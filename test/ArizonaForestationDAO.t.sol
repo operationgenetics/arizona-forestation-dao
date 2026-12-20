@@ -62,7 +62,8 @@ contract ArizonaForestationDAOTest is Test {
     }
 
     function testConstants() public view {
-        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x2D8760e2877148d239a54952A458710553B2B54b);
+        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8);
+        assertEq(dao.PQC_VERIFIER_ADDRESS(), 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92);
         assertEq(dao.INITIAL_ADMIN(), ADMIN);
         assertEq(dao.QUORUM_THRESHOLD_LP(), 100 * 10**18);
         assertEq(dao.MONTHLY_LP_ISSUANCE(), 100 * 10**18);

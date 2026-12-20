@@ -17,15 +17,22 @@ interface IObscuraToken {
  *         bamboo harvesting and free global community distribution for building supplies.
  * 
  * @dev SECURITY NOTICE: Hybrid PQC (ML-DSA-65 Dilithium + Ed25519) verification is performed
- *       NATIVELY ON-CHAIN using vendored, audited Solidity libraries (contracts/pqc/):
- *       MLDSA65.sol (FIPS 204) and Ed25519.sol (RFC 8032). Both robot signatures MUST verify
- *       over the 32-byte domain-separated expectedMessageHash, otherwise the transaction
- *       reverts with InvalidPqcSignature (FAILS CLOSED).
+ *       NATIVELY ON-CHAIN using the audited Solidity libraries in contracts/pqc/:
+ *       MLDSA65.sol (FIPS 204) and Ed25519.sol (RFC 8032). Because the full crypto stack
+ *       exceeds the 24KB EVM contract limit, verification executes in linked library
+ *       contracts deployed alongside this DAO (deploy.js deploys and links them). Both robot
+ *       signatures MUST verify over the 32-byte domain-separated expectedMessageHash,
+ *       otherwise the transaction reverts with InvalidPqcSignature (FAILS CLOSED).
  * 
  * @dev BIOMETRIC DATA: Biometric templates are NEVER stored on-chain, in contract storage,
  *       events, or repository files. Only the robot MCU hardware public key is configured on-chain.
  *       Biometric verification occurs OFF-CHAIN on the MCU; only the cryptographic proof
  *       (hybrid PQC signature) is submitted on-chain.
+ * 
+ * @dev DEPLOYMENT ADDRESSES:
+ *       Obscura token (OBS): 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8
+ *       PqcWots verifier (external deployment): 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
+ *       DAO admin / robot MCU relayer wallet: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e
  * 
  * @dev HARDCODED MANDATES: Ecological rules are encoded as immutable string constants.
  *       ON-CHAIN ENFORCEMENT: The contract gates fund releases on proposal compliance flags
@@ -63,7 +70,8 @@ contract ArizonaForestationDAO {
     error VaultInsufficientBalance();
 
     // --- Constants & Hardcoded Addresses ---
-    address public constant OBS_TOKEN_ADDRESS = 0x2D8760e2877148d239a54952A458710553B2B54b;
+    address public constant OBS_TOKEN_ADDRESS = 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8;
+    address public constant PQC_VERIFIER_ADDRESS = 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92;
     address public constant INITIAL_ADMIN = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
     uint256 public constant OBS_DECIMALS = 18;
     uint256 public constant DAI_DECIMALS = 18;

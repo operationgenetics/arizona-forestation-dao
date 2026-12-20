@@ -10,7 +10,8 @@ PHASE 1: Repository discovery - COMPLETE
 - Foundry config: solc 0.8.24, optimizer 200 runs
 
 PHASE 2: Requirement matrix - IN PROGRESS
-- OBS token: 0x2D8760e2877148d239a54952A458710553B2B54b, 18 decimals
+- OBS token: 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8, 18 decimals
+- PQC verifier: 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
 - Admin: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e
 - Bonding curve goal: 5 Billion DAI threshold
 - Monthly LP issuance: 100 LP tokens

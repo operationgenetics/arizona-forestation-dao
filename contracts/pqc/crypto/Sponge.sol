@@ -25,12 +25,12 @@ library Sponge {
         uint256 offset;
     }
 
-    function init(uint256 rate, uint256 numRounds) internal pure returns (State memory s) {
+    function init(uint256 rate, uint256 numRounds) public pure returns (State memory s) {
         s.rate = rate;
         s.numRounds = numRounds;
     }
 
-    function absorb(State memory s, bytes memory data) internal pure {
+    function absorb(State memory s, bytes memory data) public pure returns (State memory) {
         uint256 rate = s.rate;
         uint256 offset = s.offset;
         uint256 len = data.length;
@@ -64,9 +64,10 @@ library Sponge {
         }
 
         s.offset = offset;
+        return s;
     }
 
-    function finalize(State memory s, uint8 padByte) internal pure {
+    function finalize(State memory s, uint8 padByte) public pure returns (State memory) {
         uint256 rate = s.rate;
         uint256 offset = s.offset;
         uint256 buf = bufPtr(s);
@@ -84,9 +85,11 @@ library Sponge {
         blockOut(lanes, buf, rate);
 
         s.offset = 0;
+        return s;
     }
 
-    function squeeze(State memory s, bytes memory out) internal pure {
+    function squeeze(State memory s, uint256 len) public pure returns (State memory, bytes memory out) {
+        out = new bytes(len);
         uint256 rate = s.rate;
         uint256 offset = s.offset;
         uint256 len = out.length;
@@ -119,6 +122,7 @@ library Sponge {
         }
 
         s.offset = offset;
+        return (s, out);
     }
 
     function xorBlockIn(uint256 lanes, uint256 buf, uint256 rate) private pure {

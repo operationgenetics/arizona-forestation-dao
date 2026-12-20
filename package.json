@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@walletconnect/ethereum-provider": "^2.26.2",
+    "ethers": "^6.18.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

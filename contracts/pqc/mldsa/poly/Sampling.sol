@@ -30,17 +30,14 @@ library Sampling {
         }
 
         Sponge4.State memory s = Sponge4.init(SHAKE128x4.RATE, rounds);
-        Sponge4.absorb(s, seeds);
-        Sponge4.finalize(s, SHAKE128x4.PAD_BYTE);
+        s = Sponge4.absorb(s, seeds);
+        s = Sponge4.finalize(s, SHAKE128x4.PAD_BYTE);
 
         bytes[4] memory bufs;
-        for (uint256 j = 0; j < 4; j++) {
-            bufs[j] = new bytes(SHAKE128x4.RATE);
-        }
 
         uint256[4] memory n;
         while (n[0] < N || n[1] < N || n[2] < N || n[3] < N) {
-            Sponge4.squeeze(s, bufs);
+            (s, bufs) = Sponge4.squeeze(s, SHAKE128x4.RATE);
 
             for (uint256 j = 0; j < 4; j++) {
                 if (n[j] < N) n[j] = rejectionScan(bufs[j], out[j], n[j]);
@@ -76,11 +73,11 @@ library Sampling {
     // Last parameter `rounds` selects the XOF: 24 for SHAKE256, 12 for TurboSHAKE256.
     function sampleInBall(bytes memory seed, uint256[N] memory out, uint256 rounds) internal pure {
         Sponge.State memory s = Sponge.init(SHAKE256.RATE, rounds);
-        Sponge.absorb(s, seed);
-        Sponge.finalize(s, SHAKE256.PAD_BYTE);
+        s = Sponge.absorb(s, seed);
+        s = Sponge.finalize(s, SHAKE256.PAD_BYTE);
 
-        bytes memory signBytes = new bytes(8);
-        Sponge.squeeze(s, signBytes);
+        bytes memory signBytes;
+        (s, signBytes) = Sponge.squeeze(s, 8);
 
         uint256 signs = 0;
         for (uint256 b = 0; b < 8; b++) {
@@ -91,10 +88,10 @@ library Sampling {
         uint256 from = N - TAU;
         uint256 i = from;
 
-        bytes memory buf = new bytes(SHAKE256.RATE);
+        bytes memory buf;
 
         while (i < N) {
-            Sponge.squeeze(s, buf);
+            (s, buf) = Sponge.squeeze(s, SHAKE256.RATE);
 
             for (uint256 off = 0; off < SHAKE256.RATE && i < N; off++) {
                 uint256 t = uint8(buf[off]);

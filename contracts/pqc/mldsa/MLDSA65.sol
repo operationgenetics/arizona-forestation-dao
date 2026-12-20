@@ -14,7 +14,7 @@ library MLDSA65 {
     uint256 internal constant CTILDE_BYTES = MLDSA65Core.CTILDE_BYTES;
     uint256 internal constant MAX_CTX_BYTES = MLDSA65Core.MAX_CTX_BYTES;
 
-    function verify(bytes memory pk, bytes memory message, bytes memory sig) internal pure returns (bool) {
+    function verify(bytes memory pk, bytes memory message, bytes memory sig) public pure returns (bool) {
         return MLDSA65Core.verify(pk, message, "", sig, ROUNDS);
     }
 

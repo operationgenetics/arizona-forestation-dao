@@ -17,15 +17,15 @@ library SHAKE128x4 {
         return Sponge4.init(RATE, ROUNDS);
     }
 
-    function absorb(Sponge4.State memory s, bytes[WAYS] memory data) internal pure {
-        Sponge4.absorb(s, data);
+    function absorb(Sponge4.State memory s, bytes[WAYS] memory data) internal pure returns (Sponge4.State memory) {
+        return Sponge4.absorb(s, data);
     }
 
-    function finalize(Sponge4.State memory s) internal pure {
-        Sponge4.finalize(s, PAD_BYTE);
+    function finalize(Sponge4.State memory s) internal pure returns (Sponge4.State memory) {
+        return Sponge4.finalize(s, PAD_BYTE);
     }
 
-    function squeeze(Sponge4.State memory s, bytes[WAYS] memory out) internal pure {
-        Sponge4.squeeze(s, out);
+    function squeeze(Sponge4.State memory s, uint256 outLen) internal pure returns (Sponge4.State memory, bytes[WAYS] memory out) {
+        return Sponge4.squeeze(s, outLen);
     }
 }

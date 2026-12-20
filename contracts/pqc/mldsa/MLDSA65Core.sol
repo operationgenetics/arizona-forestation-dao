@@ -63,18 +63,18 @@ library MLDSA65Core {
     function verifyInternal(bytes memory pk, bytes memory mPrime, bytes memory sig, uint256 rounds) internal pure returns (bool) {
         if (pk.length != PK_BYTES) return false;
 
-        bytes memory tr = new bytes(TR_BYTES);
         Sponge.State memory s = Sponge.init(SHAKE256.RATE, rounds);
-        Sponge.absorb(s, pk);
-        Sponge.finalize(s, SHAKE256.PAD_BYTE);
-        Sponge.squeeze(s, tr);
+        s = Sponge.absorb(s, pk);
+        s = Sponge.finalize(s, SHAKE256.PAD_BYTE);
+        bytes memory tr;
+        (s, tr) = Sponge.squeeze(s, TR_BYTES);
 
-        bytes memory mu = new bytes(MU_BYTES);
         s = Sponge.init(SHAKE256.RATE, rounds);
-        Sponge.absorb(s, tr);
-        Sponge.absorb(s, mPrime);
-        Sponge.finalize(s, SHAKE256.PAD_BYTE);
-        Sponge.squeeze(s, mu);
+        s = Sponge.absorb(s, tr);
+        s = Sponge.absorb(s, mPrime);
+        s = Sponge.finalize(s, SHAKE256.PAD_BYTE);
+        bytes memory mu;
+        (s, mu) = Sponge.squeeze(s, MU_BYTES);
 
         return verifyCore(pk, mu, sig, rounds);
     }
@@ -158,12 +158,12 @@ library MLDSA65Core {
 
     function challengeMatches(bytes memory sig, bytes memory mu, bytes memory w1Enc, uint256 rounds) private pure returns (bool) {
         Sponge.State memory s = Sponge.init(SHAKE256.RATE, rounds);
-        Sponge.absorb(s, mu);
-        Sponge.absorb(s, w1Enc);
-        Sponge.finalize(s, SHAKE256.PAD_BYTE);
+        s = Sponge.absorb(s, mu);
+        s = Sponge.absorb(s, w1Enc);
+        s = Sponge.finalize(s, SHAKE256.PAD_BYTE);
 
-        bytes memory expected = new bytes(CTILDE_BYTES);
-        Sponge.squeeze(s, expected);
+        bytes memory expected;
+        (s, expected) = Sponge.squeeze(s, CTILDE_BYTES);
 
         for (uint256 i = 0; i < CTILDE_BYTES; i++) {
             if (expected[i] != sig[i]) return false;
