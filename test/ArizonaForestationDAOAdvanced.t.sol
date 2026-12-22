@@ -9,7 +9,11 @@ contract AdvancedMockBindingCurveToken is IObscuraToken {
     uint256 public raisedDAI = 6_000_000_000 * 10**18;
     mapping(address => uint256) public balances;
 
-    function totalRaisedDAI() external view returns (uint256) {
+    function totalDaiCollected() external view returns (uint256) {
+        return raisedDAI;
+    }
+
+    function daiReserve() external view returns (uint256) {
         return raisedDAI;
     }
 

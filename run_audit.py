@@ -537,8 +537,8 @@ OBS TOKEN
 ============================================================
 
 Required OBS token:
-0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8
-PQC verifier: 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
+0x57f77AeD5605Be539C055A56fB267D38d794Ec4A
+PQC verifier: 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588
 
 Verify the actual implementation.
 

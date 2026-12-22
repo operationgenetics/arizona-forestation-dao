@@ -1,4 +1,10 @@
 {
+  "scripts": {
+    "deploy": "node deploy.js",
+    "abi:export": "node console/scripts/export-abi.js",
+    "console": "node console/backend.js",
+    "console:test": "node --test console/test/console.test.js"
+  },
   "dependencies": {
     "@walletconnect/ethereum-provider": "^2.26.2",
     "ethers": "^6.18.0",

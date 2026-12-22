@@ -8,7 +8,11 @@ contract MockObscuraToken is IObscuraToken {
     uint256 public raisedDAI = 6_000_000_000 * 10**18;
     mapping(address => uint256) public balances;
 
-    function totalRaisedDAI() external view returns (uint256) {
+    function totalDaiCollected() external view returns (uint256) {
+        return raisedDAI;
+    }
+
+    function daiReserve() external view returns (uint256) {
         return raisedDAI;
     }
 
@@ -62,8 +66,8 @@ contract ArizonaForestationDAOTest is Test {
     }
 
     function testConstants() public view {
-        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8);
-        assertEq(dao.PQC_VERIFIER_ADDRESS(), 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92);
+        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A);
+        assertEq(dao.PQC_VERIFIER_ADDRESS(), 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588);
         assertEq(dao.INITIAL_ADMIN(), ADMIN);
         assertEq(dao.QUORUM_THRESHOLD_LP(), 100 * 10**18);
         assertEq(dao.MONTHLY_LP_ISSUANCE(), 100 * 10**18);

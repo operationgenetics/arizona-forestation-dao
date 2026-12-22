@@ -7,7 +7,12 @@ import {MLDSA65} from "./pqc/mldsa/MLDSA65.sol";
 import {Ed25519} from "./pqc/ed25519/Ed25519.sol";
 
 interface IObscuraToken {
-    function totalRaisedDAI() external view returns (uint256);
+    /// @notice Cumulative DAI collected by the OBS bonding curve (verified live on the
+    ///         deployed OBS token: selector 0x57d0e873). The token does NOT expose
+    ///         totalRaisedDAI().
+    function totalDaiCollected() external view returns (uint256);
+    /// @notice Current DAI reserve held by the bonding curve (selector 0xe2771ec8).
+    function daiReserve() external view returns (uint256);
 }
 
 /**
@@ -30,8 +35,8 @@ interface IObscuraToken {
  *       (hybrid PQC signature) is submitted on-chain.
  * 
  * @dev DEPLOYMENT ADDRESSES:
- *       Obscura token (OBS): 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8
- *       PqcWots verifier (external deployment): 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92
+ *       Obscura token (OBS): 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A
+ *       PqcWots verifier (external deployment): 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588
  *       DAO admin / robot MCU relayer wallet: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e
  * 
  * @dev HARDCODED MANDATES: Ecological rules are encoded as immutable string constants.
@@ -70,8 +75,8 @@ contract ArizonaForestationDAO {
     error VaultInsufficientBalance();
 
     // --- Constants & Hardcoded Addresses ---
-    address public constant OBS_TOKEN_ADDRESS = 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8;
-    address public constant PQC_VERIFIER_ADDRESS = 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92;
+    address public constant OBS_TOKEN_ADDRESS = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
+    address public constant PQC_VERIFIER_ADDRESS = 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
     address public constant INITIAL_ADMIN = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
     uint256 public constant OBS_DECIMALS = 18;
     uint256 public constant DAI_DECIMALS = 18;
@@ -270,8 +275,16 @@ contract ArizonaForestationDAO {
      */
     function checkAndUnlockBondingCurveFunds() public {
         if (!bondingCurveFundsUnlocked) {
-            uint256 raised = IObscuraToken(OBS_TOKEN_ADDRESS).totalRaisedDAI();
-            // Validate decimals: totalRaisedDAI should be in DAI (18 decimals)
+            // The OBS token exposes totalDaiCollected() (cumulative DAI raised on the
+            // bonding curve) and daiReserve() (current reserve). Prefer the cumulative
+            // counter; fall back to the reserve if the token lacks it.
+            uint256 raised;
+            try IObscuraToken(OBS_TOKEN_ADDRESS).totalDaiCollected() returns (uint256 collected) {
+                raised = collected;
+            } catch {
+                raised = IObscuraToken(OBS_TOKEN_ADDRESS).daiReserve();
+            }
+            // DAI is 18 decimals, same as the BONDING_CURVE_GOAL constant.
             if (raised >= BONDING_CURVE_GOAL) {
                 bondingCurveFundsUnlocked = true;
                 emit BondingCurveUnlocked(raised);

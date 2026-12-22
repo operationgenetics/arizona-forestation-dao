@@ -58,21 +58,47 @@ async function deployContract(signer, name, links = []) {
     return address;
 }
 
+// Already-deployed, stateless PQC libraries can be reused to save gas and
+// wallet approvals: set <NAME>_ADDRESS in the environment.
+const REUSED_LIBRARIES = {
+    Sponge: process.env.SPONGE_ADDRESS,
+    Sponge4: process.env.SPONGE4_ADDRESS,
+    MLDSA65: process.env.MLDSA65_ADDRESS,
+    Ed25519: process.env.ED25519_ADDRESS,
+};
+
+async function deployOrReuse(signer, name, links = []) {
+    const existing = REUSED_LIBRARIES[name];
+    if (existing) {
+        if (!ethers.isAddress(existing)) {
+            throw new Error(`Invalid ${name.toUpperCase()}_ADDRESS: ${existing}`);
+        }
+        const address = ethers.getAddress(existing);
+        const code = await signer.provider.getCode(address);
+        if (code === "0x") {
+            throw new Error(`No contract code at ${name} address ${address} (${name.toUpperCase()}_ADDRESS).`);
+        }
+        console.log(`\nReusing ${name} at ${address} (already deployed, no gas spent)`);
+        return address;
+    }
+    return deployContract(signer, name, links);
+}
+
 async function deployAll(signer) {
     // The DAO inlines an entire post-quantum crypto stack, which exceeds the
     // 24KB EVM contract limit. The PQC code is therefore deployed as linked
     // library contracts first, and the DAO is linked against them.
     console.log("\nDeploying PQC libraries (required for the 24KB contract limit)...");
 
-    const sponge = await deployContract(signer, "Sponge");
-    const sponge4 = await deployContract(signer, "Sponge4");
+    const sponge = await deployOrReuse(signer, "Sponge");
+    const sponge4 = await deployOrReuse(signer, "Sponge4");
 
-    const mldsa65 = await deployContract(signer, "MLDSA65", [
+    const mldsa65 = await deployOrReuse(signer, "MLDSA65", [
         { fqName: "contracts/pqc/crypto/Sponge.sol:Sponge", address: sponge },
         { fqName: "contracts/pqc/crypto/Sponge4.sol:Sponge4", address: sponge4 },
     ]);
 
-    const ed25519 = await deployContract(signer, "Ed25519");
+    const ed25519 = await deployOrReuse(signer, "Ed25519");
 
     console.log("\nDeploying ArizonaForestationDAO...");
     const dao = await deployContract(signer, "ArizonaForestationDAO", [
@@ -158,9 +184,12 @@ async function main() {
     }
 
     // Hardcoded deployment parameters (no user input needed)
+    const reusedCount = Object.values(REUSED_LIBRARIES).filter(Boolean).length;
+    const txCount = 1 + (4 - reusedCount);
+
     console.log("\nDeploying ArizonaForestationDAO to Arbitrum One...");
     console.log("No constructor arguments: the DAO uses hardcoded constants.");
-    console.log("This deployment sends 5 transactions (4 PQC libraries + the DAO).");
+    console.log(`This deployment sends ${txCount} transaction(s) (${4 - reusedCount} PQC librar${4 - reusedCount === 1 ? "y" : "ies"} + the DAO; ${reusedCount} reused).`);
     console.log("Approve each one in MetaMask (gas paid in Arbitrum One ETH)...");
 
     const { dao, sponge, sponge4, mldsa65, ed25519 } = await deployAll(signer);
@@ -175,8 +204,8 @@ async function main() {
     console.log("  MLDSA65:              " + mldsa65);
     console.log("  Ed25519:              " + ed25519);
     console.log("\nHardcoded in contract:");
-    console.log("  OBS token:           0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8");
-    console.log("  PQC verifier:        0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92");
+    console.log("  OBS token:           0x57f77AeD5605Be539C055A56fB267D38d794Ec4A");
+    console.log("  PQC verifier:        0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588");
     console.log("  Update/admin wallet: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e");
     console.log("");
     console.log("Next steps:");

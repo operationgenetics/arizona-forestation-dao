@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arizona Forestation DAO — Console</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1>🌳 Arizona Forestation DAO</h1>
+    <span class="sub">Arbitrum One · chain 42161 · console + backend</span>
+  </div>
+  <div class="header-right">
+    <label class="dao-addr">DAO
+      <input id="daoAddress" spellcheck="false" size="42">
+      <button id="applyDao" class="small">Apply</button>
+    </label>
+    <button id="connectBtn">Connect wallet</button>
+    <span id="account" class="account"></span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="card" id="membershipCard">
+    <h2>Membership &amp; LP weight</h2>
+    <p class="note">
+      <strong>Join is open and free but grants no LP weight.</strong> Proposing requires
+      <strong>≥ 50 LP</strong>. Monthly LP weight comes from
+      <code>issueMonthlyLp()</code> <span class="sel">0x883587d3</span> (permissionless claim)
+      or admin <code>setMonthlyLpBalance()</code> <span class="sel">0x5aec71e3</span>.
+      LP expires at the end of each 30-day month.
+    </p>
+    <div class="row">
+      <button id="joinBtn">Join DAO (free)</button>
+      <button id="claimBtn">Claim monthly LP · 0x883587d3</button>
+      <button id="refreshWeightBtn" class="small">Refresh weight</button>
+    </div>
+    <div class="stats">
+      <div>Month ID: <strong id="monthId">–</strong></div>
+      <div>Your LP weight: <strong id="lpWeight">–</strong></div>
+      <div>Member: <strong id="isMember">–</strong></div>
+      <div>Vault: <strong id="vaultBalance">–</strong> OBS</div>
+      <div>Bonding curve: <strong id="curveStatus">–</strong></div>
+    </div>
+    <details class="admin-grant">
+      <summary>Admin grant LP · 0x5aec71e3 (admin wallet only)</summary>
+      <div class="form">
+        <label>Account <input id="grantAccount" placeholder="0x…" spellcheck="false"></label>
+        <label>Month ID <input id="grantMonth" placeholder="current month"></label>
+        <label>LP amount <input id="grantAmount" value="100"></label>
+        <button id="grantBtn">setMonthlyLpBalance</button>
+      </div>
+    </details>
+  </section>
+
+  <section class="card" id="createCard">
+    <h2>Create proposal <span class="sel">0xf6d47661</span></h2>
+    <p class="note">Requires ≥ 50 LP this month. Funds are requested in OBS (18 decimals);
+      released in 3 tranches 60 days apart after robot PQC authorization.</p>
+    <div class="form">
+      <label>Description <textarea id="pDescription" rows="3" placeholder="Forestation / off-grid project description…"></textarea></label>
+      <label>Requested funds (OBS) <input id="pFunds" placeholder="e.g. 300"></label>
+      <label>Recipient <input id="pRecipient" placeholder="0x…" spellcheck="false"></label>
+      <label>PQC proof hash (bytes32)
+        <span class="inline"><input id="pHash" spellcheck="false"><button id="randHash" class="small">Random</button></span>
+      </label>
+      <label class="check"><input type="checkbox" id="pMandate" checked>
+        I confirm the eco &amp; bamboo mandate (required true)</label>
+      <label class="check"><input type="checkbox" id="rawMode"> Send as raw calldata (0xf6d47661 entry)</label>
+      <div id="rawBox" class="hidden">
+        <label>Calldata (editable) <textarea id="pCalldata" rows="4" spellcheck="false"></textarea></label>
+        <pre id="pLayout" class="layout"></pre>
+      </div>
+      <button id="createBtn" class="primary">Create proposal</button>
+    </div>
+  </section>
+
+  <section class="card" id="proposalsCard">
+    <h2>Proposals <button id="refreshProposals" class="small">Refresh</button></h2>
+    <p class="note">Status is maintained by the backend: it updates on
+      <code>executeProposal</code> / <code>timeoutProposal</code> events and reconciles
+      with on-chain state.</p>
+    <div class="table-wrap">
+      <table id="proposalsTable">
+        <thead><tr>
+          <th>ID</th><th>Proposer</th><th>Description</th><th>OBS</th>
+          <th>Yes / No (LP)</th><th>Milestones</th><th>Status</th><th>Actions</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="rawCard">
+    <h2>Raw calldata call</h2>
+    <p class="note">Send any selector with hand-built calldata — works even for functions
+      missing from a recovered ABI. Builder encodes from the full canonical ABI.</p>
+    <div class="form">
+      <label>Builder: function
+        <select id="rawFn"></select>
+      </label>
+      <label>Args (JSON array) <textarea id="rawArgs" rows="3" spellcheck="false"></textarea></label>
+      <div class="row">
+        <button id="rawEncode" class="small">Encode → calldata</button>
+        <button id="rawDecode" class="small">Decode calldata</button>
+      </div>
+      <label>Calldata (hex) <textarea id="rawCalldata" rows="4" spellcheck="false" placeholder="0xf6d47661…"></textarea></label>
+      <pre id="rawDecoded" class="layout"></pre>
+      <button id="rawSend" class="primary">Send raw transaction</button>
+    </div>
+  </section>
+
+  <section class="card" id="readCard">
+    <h2>Read contract</h2>
+    <div class="form">
+      <label>Function <select id="readFn"></select></label>
+      <label>Args (JSON array) <input id="readArgs" value="[]" spellcheck="false"></label>
+      <button id="readBtn">Call</button>
+      <pre id="readResult" class="layout"></pre>
+    </div>
+  </section>
+
+  <section class="card" id="eventsCard">
+    <h2>Event feed</h2>
+    <p class="note">Decoded with the full ABI — including <code>ProposalCreated</code>
+      topic <span class="sel">0x963980e3</span>.</p>
+    <ul id="eventsList" class="events"></ul>
+  </section>
+</main>
+
+<footer><pre id="txLog"></pre></footer>
+
+<script src="/vendor/ethers.umd.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
