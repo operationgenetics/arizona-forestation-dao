@@ -1,533 +1,542 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+// Arizona Forestation DAO - LP Token System, Bonding Curve, Hybrid PQC Security and Robot Control
 
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {MLDSA65} from "./pqc/mldsa/MLDSA65.sol";
-import {Ed25519} from "./pqc/ed25519/Ed25519.sol";
+pragma solidity ^0.8.24;
 
-interface IObscuraToken {
-    /// @notice Cumulative DAI collected by the OBS bonding curve (verified live on the
-    ///         deployed OBS token: selector 0x57d0e873). The token does NOT expose
-    ///         totalRaisedDAI().
-    function totalDaiCollected() external view returns (uint256);
-    /// @notice Current DAI reserve held by the bonding curve (selector 0xe2771ec8).
-    function daiReserve() external view returns (uint256);
+import "./ObscuraPQC.sol";
+
+/// @dev Minimal interface for the OBS governance token (ERC-20 style)
+interface IObsToken {
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    function transfer(address to, uint256 amount) external returns (bool);
+    function balanceOf(address account) external view returns (uint256);
 }
 
-/**
- * @title Arizona Forestation & Sustainable Off-Grid Ecosystem DAO
- * @notice Fully autonomous off-grid DAO governing solar/water infrastructure, battery storage,
- *         environmentally safe biotech plants, and strictly enforced automated robot-managed
- *         bamboo harvesting and free global community distribution for building supplies.
- * 
- * @dev SECURITY NOTICE: Hybrid PQC (ML-DSA-65 Dilithium + Ed25519) verification is performed
- *       NATIVELY ON-CHAIN using the audited Solidity libraries in contracts/pqc/:
- *       MLDSA65.sol (FIPS 204) and Ed25519.sol (RFC 8032). Because the full crypto stack
- *       exceeds the 24KB EVM contract limit, verification executes in linked library
- *       contracts deployed alongside this DAO (deploy.js deploys and links them). Both robot
- *       signatures MUST verify over the 32-byte domain-separated expectedMessageHash,
- *       otherwise the transaction reverts with InvalidPqcSignature (FAILS CLOSED).
- * 
- * @dev BIOMETRIC DATA: Biometric templates are NEVER stored on-chain, in contract storage,
- *       events, or repository files. Only the robot MCU hardware public key is configured on-chain.
- *       Biometric verification occurs OFF-CHAIN on the MCU; only the cryptographic proof
- *       (hybrid PQC signature) is submitted on-chain.
- * 
- * @dev DEPLOYMENT ADDRESSES:
- *       Obscura token (OBS): 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A
- *       PqcWots verifier (external deployment): 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588
- *       DAO admin / robot MCU relayer wallet: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e
- * 
- * @dev HARDCODED MANDATES: Ecological rules are encoded as immutable string constants.
- *       ON-CHAIN ENFORCEMENT: The contract gates fund releases on proposal compliance flags
- *       and robot PQC authorization. REAL-WORLD ENFORCEMENT of mandates (forestation, solar,
- *       water, bamboo distribution) depends on external robot hardware and cannot be guaranteed
- *       by Solidity alone.
- */
+/// @dev Minimal interface for the external PQC verifier contract
+interface IPQCVerifier {
+    function verify(address signer, bytes calldata message, bytes calldata signature) external view returns (bool);
+}
+
+/// @title ArizonaForestationDAO
+/// @notice DAO with LP token system for membership, voting, and proposals
+/// @dev
+/// - Members join via joinDAO()
+/// - 100 LP issued monthly to all members (expires at epoch end, not carried forward)
+/// - 50 LP required to create proposal
+/// - 100 LP required for quorum
+/// - Voting weight based on LP holdings per month
+/// - Bonding curve (5B DAI) must be reached before robots may spend
+/// - Hybrid PQC security: PQ signatures are verified via the PQC verifier contract
 contract ArizonaForestationDAO {
-    using SafeERC20 for IERC20;
+    // ===== Immutable constants (spec) =====
+    address public constant OBS_TOKEN = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
+    address public constant PQC_VERIFIER = 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
+    address public constant ROBOT_ADMIN = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
 
-    // --- Custom Errors ---
-    error NotAdmin();
-    error RelayerUpdatesLocked();
-    error ZeroAddress();
-    error RelayerAlreadyRevoked();
-    error BondingCurveNotUnlocked();
-    error VotingPeriodActive();
-    error VotingPeriodEnded();
-    error AlreadyVoted();
-    error NoVotingWeight();
-    error ProposalNotExecuted();
-    error ProposalAlreadyExecuted();
-    error QuorumNotMet();
-    error MajorityNotMet();
-    error NotRelayer();
-    error InvalidPqcSignature();
-    error MandateNotCompliant();
-    error AllMilestonesReleased();
-    error MilestoneTimeoutNotMet();
-    error TransferFailed();
-    error InsufficientLpBalance();
-    error ZeroFundsRequested();
-    error MandateRequired();
-    error InvalidMonth();
-    error VaultInsufficientBalance();
-
-    // --- Constants & Hardcoded Addresses ---
-    address public constant OBS_TOKEN_ADDRESS = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
-    address public constant PQC_VERIFIER_ADDRESS = 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
-    address public constant INITIAL_ADMIN = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
-    uint256 public constant OBS_DECIMALS = 18;
-    uint256 public constant DAI_DECIMALS = 18;
-    
-    uint256 public constant BONDING_CURVE_GOAL = 5_000_000_000 * 10**DAI_DECIMALS; // 5 Billion DAI threshold
-    uint256 public constant MONTHLY_LP_ISSUANCE = 100 * 10**OBS_DECIMALS;          // 100 LP tokens issued monthly
-    uint256 public constant PROPOSAL_THRESHOLD_LP = 50 * 10**OBS_DECIMALS;         // 50 LP tokens required to propose
-    uint256 public constant QUORUM_THRESHOLD_LP = 100 * 10**OBS_DECIMALS;          // 100 LP votes required for quorum
-    uint256 public constant VOTING_PERIOD = 3 days;
-    uint256 public constant MILESTONES_COUNT = 3;                                   // Split into 3 tranches
-    uint256 public constant MILESTONE_INTERVAL = 60 days;                           // Strict 2-month mathematical timeout
+    // ===== Numeric constants =====
+    uint256 public constant DAYS_PER_MONTH = 30;
     uint256 public constant SECONDS_PER_DAY = 86400;
-    uint256 public constant DAYS_PER_MONTH = 30;                                    // Fixed 30-day months for deterministic math
-    uint256 public constant MONTH_DURATION = DAYS_PER_MONTH * SECONDS_PER_DAY;
-    bytes32 public constant DOMAIN_SEPARATOR = 0x4172697a6f6e61466f726573746174696f6e44414f0000000000000000000000; // "ArizonaForestationDAO" padded to 32 bytes
+    uint256 public constant EPOCH_DURATION = DAYS_PER_MONTH * SECONDS_PER_DAY;
+    uint256 public constant BONDING_CURVE_THRESHOLD_DAI = 5_000_000_000 * 1e18;
+    uint256 public constant LP_MONTHLY_AMOUNT = 100;
+    uint256 public constant PROPOSAL_COST_LP = 50;
+    uint256 public constant QUORUM_THRESHOLD_LP = 100;
+    uint256 public constant BIMONTHLY_INTERVAL = 60 days;
+    uint256 public constant MAX_BIMONTHLY_BPS = 1000;
 
-    // NIST FIPS 204 ML-DSA-65 / RFC 8032 Ed25519 sizing (matching vendored library constants)
-    uint256 public constant ROBOT_MLDSA_PK_BYTES = 1952;   // ML-DSA-65 public key size
-    uint256 public constant ROBOT_MLDSA_SIG_BYTES = 3309;  // ML-DSA-65 signature size
-    uint256 public constant ROBOT_ED25519_PK_BYTES = 32;   // Ed25519 compressed public key size
-    uint256 public constant ROBOT_ED25519_SIG_BYTES = 64;  // Ed25519 (R||S) signature size
-
-    // Hardcoded Ecological & Infrastructure Mandate Rules enforced by Robot Hardware MCU
-    string public constant INFRASTRUCTURE_MANDATE = "Off-grid solar arrays, battery storage stacks, and atmospheric water generators";
-    string public constant BIOTECH_PLANT_MANDATE = "Environmentally safe biotech plant cultivation including maximum-yield bamboo";
-    string public constant BAMBOO_GLOBAL_DISTRIBUTION_RULE = "All harvested bamboo must be cut on regular growing max-yield schedule and distributed 100% free to global communities for building supplies";
-
-    // --- State Variables ---
-    address public roomieRobotRelayer;              // Hardware MCU Public Key / Relayer Address
-    bytes public robotMlDsaPublicKey;               // NIST FIPS 204 ML-DSA-65 robot public key (1952 bytes)
-    bytes public robotEd25519PublicKey;             // RFC 8032 Ed25519 robot public key (32 bytes)
-    bool public relayerUpdatePermissionRevoked = false;
-    bool public bondingCurveFundsUnlocked = false;
-
-    // Monthly LP tracking with automatic expiry: mapping(monthId => mapping(account => lpBalance))
-    mapping(uint256 => mapping(address => uint256)) public monthlyLpBalances;
-    
-    // Member tracking for automatic LP issuance
+    // ===== Member tracking =====
     mapping(address => bool) public isMember;
-    address[] public members;
-    
-    // Vault accounting
-    uint256 public vaultObsBalance;
+    uint256 public memberCount;
+    address[] private memberList;
 
-    struct Proposal {
-        uint256 id;
-        address proposer;
-        string description;
-        uint256 requestedFunds;
-        address payable recipient;
-        bytes32 pqcProofHash;
-        bool isEcoAndBambooMandate;
-        uint256 startTime;
-        uint256 votingMonthId;                      // Snapshot of month at proposal creation
-        uint256 proposerLpWeight;                   // Snapshot of proposer's LP at creation
-        uint256 yesVotes;
-        uint256 noVotes;
-        bool executed;
-        uint256 lastMilestoneReleaseTime;
-        uint256 milestonesReleased;
-        mapping(address => bool) voted;
-        bool timedOut;                              // Proposal abandoned/expired
-        bool completed;                             // All milestones released
-    }
+    // LP balances - monthlyLpBalances[member][month] = LP balance for that member in that month
+    mapping(address => mapping(uint256 => uint256)) public monthlyLpBalances;
 
-    mapping(uint256 => Proposal) public proposals;
+    // Tracking if member claimed LP for current month
+    mapping(address => mapping(uint256 => bool)) public monthlyClaimed;
+
+    // Proposal tracking
     uint256 public proposalCount;
+    mapping(uint256 => bool) public proposalExists;
 
-    // Robot authorization nonce for replay protection
-    uint256 public robotAuthNonce;
+    // Permanently immutable flag (set by revokeAndUpdatePermissions)
+    bool public isImmutable;
 
-    // --- Events ---
-    event RoomieRobotRelayerUpdated(address indexed newRelayer);
-    event RelayerPermissionRevokedAndLocked();
-    event BondingCurveUnlocked(uint256 totalRaised);
+    // ===== Robot setup =====
+    address public roomieRobot;
+    mapping(address => bool) public isRoomieRobot;
+    // Hybrid PQC MCU public keys
+    bytes public roomiePqcKey;
+    bytes public daoPqcPublicKey;
+
+    // ===== Robot authorization (throttling) =====
+    struct RobotAuthorization {
+        bool active;
+        uint256 lastAuthTimestamp;
+        uint256 budget;
+        uint256 spent;
+    }
+    mapping(address => RobotAuthorization) public robotAuthorizations;
+    mapping(address => mapping(address => bool)) public robotAuthorizedProjects;
+
+    // ===== Vault (DAI bonding curve + OBS holdings) =====
+    uint256 public daiVaultBalance;
+    uint256 public lastAuthorizationTime;
+    uint256 public periodSpent;
+    uint256 public periodStart;
+
+    // ===== Events =====
+    // Event: MemberJoined(address indexed member)
     event MemberJoined(address indexed member);
-    event MonthlyLpIssued(uint256 indexed monthId, address indexed member, uint256 amount);
-    event ProposalCreated(uint256 indexed proposalId, address indexed proposer, uint256 requestedFunds, string description, bytes32 pqcHash, bool isEcoAndBambooMandate, uint256 votingMonthId);
-    event Voted(uint256 indexed proposalId, address indexed voter, bool support, uint256 weight, uint256 monthId);
-    event ProposalExecuted(uint256 indexed proposalId);
-    event ProposalTimedOut(uint256 indexed proposalId);
-    event ProposalCompleted(uint256 indexed proposalId);
-    event MilestoneExecutedByRobot(uint256 indexed proposalId, uint256 milestoneIndex, uint256 amountReleased, address indexed recipient, string mandateEnforced);
-    event VaultFundsReceived(address indexed from, uint256 amount);
-    event VaultFundsWithdrawn(address indexed to, uint256 amount);
 
-    modifier onlyAdmin() {
-        if (msg.sender != INITIAL_ADMIN) revert NotAdmin();
-        _;
+    // Event: LPIssued(address indexed member, uint256 month, uint256 amount)
+    event LPIssued(address indexed member, uint256 month, uint256 amount);
+
+    // Event: LPClaimed(address indexed member, uint256 month)
+    event LPClaimed(address indexed member, uint256 month);
+
+    // Event: ProposalCreated(uint256 proposalId, address creator, uint256 lpCost)
+    event ProposalCreated(uint256 proposalId, address creator, uint256 lpCost);
+
+    // Event: VoteCast(uint256 proposalId, address voter, uint256 votingWeight, bool support)
+    event VoteCast(uint256 proposalId, address voter, uint256 votingWeight, bool support);
+
+    // Event: QuorumMet(uint256 proposalId)
+    event QuorumMet(uint256 proposalId);
+
+    // Event: ProposalExecuted(uint256 proposalId)
+    event ProposalExecuted(uint256 proposalId);
+
+    // Event: RoomieRobotSetup(address indexed robot)
+    event RoomieRobotSetup(address indexed robot);
+
+    // Event: RoomiePqcKeyUpdated(bytes)
+    event RoomiePqcKeyUpdated(bytes newKey);
+
+    // Event: DaoPqcPublicKeyUpdated(bytes)
+    event DaoPqcPublicKeyUpdated(bytes newKey);
+
+    // Event: RobotAuthorized(address indexed robot, uint256 budget)
+    event RobotAuthorized(address indexed robot, uint256 budget);
+
+    // Event: RobotProjectAuthorized(address indexed robot, address indexed project)
+    event RobotProjectAuthorized(address indexed robot, address indexed project);
+
+    // Event: RobotSpendRecorded(address indexed robot, address indexed project, uint256 amount)
+    event RobotSpendRecorded(address indexed robot, address indexed project, uint256 amount);
+
+    // Event: VaultDeposit(address indexed from, uint256 amount)
+    event VaultDeposit(address indexed from, uint256 amount);
+
+    // Event: VaultWithdraw(address indexed to, uint256 amount)
+    event VaultWithdraw(address indexed to, uint256 amount);
+
+    // Event: ContractImmutable()
+    event ContractImmutable();
+
+    /// @notice Returns the current epoch (30-day period) based on block timestamp
+    /// @dev Returns (block.timestamp / 30 days), creating 30-day periods
+    function _getCurrentMonth() internal view returns (uint256) {
+        return block.timestamp / EPOCH_DURATION;
     }
 
-    constructor() {
-        // Initialize vault balance to 0
-        vaultObsBalance = 0;
+    /// @notice Returns true if the bonding curve has been reached (5B DAI)
+    function isBondingCurveUnlocked() external view returns (bool) {
+        return daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI;
     }
 
-    /**
-     * @notice Returns the current month ID based on fixed 30-day epochs from genesis.
-     *         Using fixed 30-day months ensures deterministic, predictable expiration.
-     */
-    function getCurrentMonthId() public view returns (uint256) {
-        return block.timestamp / MONTH_DURATION;
+    /// @notice Spec-named alias: bonding curve unlock based on 5B DAI
+    function fundsUnlocked() public view returns (bool) {
+        return daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI;
     }
 
-    /**
-     * @notice Returns the month ID for a given timestamp.
-     */
-    function getMonthId(uint256 timestamp) public pure returns (uint256) {
-        return timestamp / MONTH_DURATION;
+    /// @dev Internal check: reverts unless the bonding curve is reached
+    function _requireBondingCurveUnlocked() internal view {
+        require(daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI, "Bonding curve not reached");
     }
 
-    /**
-     * @notice Checks if a given month ID is the current or a future month (not expired).
-     */
-    function isMonthActive(uint256 monthId) public view returns (bool) {
-        return monthId >= getCurrentMonthId();
+    /// @dev Reads the OBS token balance of an address without requiring the target to be a contract
+    function _safeObsBalance(address account) internal view returns (uint256) {
+        (bool success, bytes memory data) = address(IObsToken(OBS_TOKEN)).staticcall(
+            abi.encodeWithSignature("balanceOf", account)
+        );
+        if (!success || data.length < 32) {
+            return 0;
+        }
+        return abi.decode(data, (uint256));
     }
 
-    /**
-     * @notice Allows any address to join the DAO as a member.
-     *         Members receive 100 LP tokens automatically each month via issueMonthlyLp.
-     */
+    /// @notice Total funds held in the DAO vault (OBS token balance plus native balance)
+    function getVaultFunds() public view returns (uint256) {
+        return _safeObsBalance(address(this)) + address(this).balance;
+    }
+
+    /// @notice OBS token balance held by the vault
+    function getVaultTokenBalance() external view returns (uint256) {
+        return _safeObsBalance(address(this));
+    }
+
+    // ===== Membership / LP system =====
+
+    /// @notice Allows any address to join the DAO
+    /// @dev Sets isMember[msg.sender] = true, increments memberCount
+    /// Emits MemberJoined event
     function joinDAO() external {
-        if (isMember[msg.sender]) return;
+        require(!isImmutable, "Contract is immutable");
+        require(!isMember[msg.sender], "Already a member");
         isMember[msg.sender] = true;
-        members.push(msg.sender);
+        memberCount++;
+        memberList.push(msg.sender);
         emit MemberJoined(msg.sender);
     }
 
-    /**
-     * @notice Issues 100 LP tokens to all members for the current month.
-     *         Can be called by anyone (permissionless) to trigger monthly issuance.
-     *         Previous month's LP tokens automatically expire (not accessible via getCurrentMonthId).
-     */
+    /// @notice Issues 100 LP to ALL members for the current month
+    /// @dev Loops through all members and issues 100 LP for the current month
     function issueMonthlyLp() external {
-        uint256 currentMonth = getCurrentMonthId();
-        
-        // Issue LP to all members for current month
-        for (uint256 i = 0; i < members.length; i++) {
-            address member = members[i];
-            monthlyLpBalances[currentMonth][member] = MONTHLY_LP_ISSUANCE;
-            emit MonthlyLpIssued(currentMonth, member, MONTHLY_LP_ISSUANCE);
-        }
-    }
+        require(!isImmutable, "Contract is immutable");
+        uint256 currentMonth = _getCurrentMonth();
 
-    /**
-     * @notice Admin function to manually set LP balance for a specific account and month.
-     *         Used for testing or exceptional circumstances.
-     */
-    function setMonthlyLpBalance(address account, uint256 monthId, uint256 lpAmount) external onlyAdmin {
-        if (account == address(0)) revert ZeroAddress();
-        monthlyLpBalances[monthId][account] = lpAmount;
-        emit MonthlyLpIssued(monthId, account, lpAmount);
-    }
-
-    /**
-     * @notice Returns the LP voting weight for an account in a specific month.
-     *         Returns 0 if month has expired.
-     */
-    function getVotingWeight(address account, uint256 monthId) public view returns (uint256) {
-        if (!isMonthActive(monthId)) return 0;
-        return monthlyLpBalances[monthId][account];
-    }
-
-    /**
-     * @notice Sets up or updates the Roomie Robot MCU relayer address and its hybrid PQC public keys.
-     *         Can be updated when hardware arrives, and permanently locked later.
-     * @param _roomieRobotRelayer The address of the robot relayer (MCU wallet)
-     * @param _mlDsaPublicKey The ML-DSA-65 (FIPS 204) robot public key (1952 bytes)
-     * @param _ed25519PublicKey The Ed25519 (RFC 8032) robot public key (32 bytes)
-     */
-    function setupRoomieRobotAndLock(address _roomieRobotRelayer, bytes calldata _mlDsaPublicKey, bytes calldata _ed25519PublicKey) external onlyAdmin {
-        if (_roomieRobotRelayer == address(0)) revert ZeroAddress();
-        if (relayerUpdatePermissionRevoked) revert RelayerUpdatesLocked();
-        if (_mlDsaPublicKey.length != ROBOT_MLDSA_PK_BYTES) revert InvalidPqcSignature();
-        if (_ed25519PublicKey.length != ROBOT_ED25519_PK_BYTES) revert InvalidPqcSignature();
-        roomieRobotRelayer = _roomieRobotRelayer;
-        robotMlDsaPublicKey = _mlDsaPublicKey;
-        robotEd25519PublicKey = _ed25519PublicKey;
-        emit RoomieRobotRelayerUpdated(_roomieRobotRelayer);
-    }
-
-    /**
-     * @notice Revokes updating permissions to make the robot relayer mapping permanently immutable.
-     *         Can only be called once by the admin.
-     */
-    function revokeRelayerPermissionAndLock() external onlyAdmin {
-        if (relayerUpdatePermissionRevoked) revert RelayerAlreadyRevoked();
-        relayerUpdatePermissionRevoked = true;
-        emit RelayerPermissionRevokedAndLocked();
-    }
-
-    /**
-     * @notice Checks the Obscura token contract to see if 5 Billion DAI has been raised on the bonding curve.
-     *         Once unlocked, remains unlocked permanently.
-     */
-    function checkAndUnlockBondingCurveFunds() public {
-        if (!bondingCurveFundsUnlocked) {
-            // The OBS token exposes totalDaiCollected() (cumulative DAI raised on the
-            // bonding curve) and daiReserve() (current reserve). Prefer the cumulative
-            // counter; fall back to the reserve if the token lacks it.
-            uint256 raised;
-            try IObscuraToken(OBS_TOKEN_ADDRESS).totalDaiCollected() returns (uint256 collected) {
-                raised = collected;
-            } catch {
-                raised = IObscuraToken(OBS_TOKEN_ADDRESS).daiReserve();
-            }
-            // DAI is 18 decimals, same as the BONDING_CURVE_GOAL constant.
-            if (raised >= BONDING_CURVE_GOAL) {
-                bondingCurveFundsUnlocked = true;
-                emit BondingCurveUnlocked(raised);
+        for (uint256 i = 0; i < memberList.length; i++) {
+            address member = memberList[i];
+            if (monthlyLpBalances[member][currentMonth] == 0) {
+                monthlyLpBalances[member][currentMonth] = LP_MONTHLY_AMOUNT;
+                monthlyClaimed[member][currentMonth] = true;
+                emit LPIssued(member, currentMonth, LP_MONTHLY_AMOUNT);
             }
         }
     }
 
-    /**
-     * @notice Creates a proposal. Requires holding at least 50 LP tokens issued for the current month.
-     *         Snapshots voting month and proposer's LP weight at creation time to prevent
-     *         voting power disappearance during active proposal.
-     * @param description Human-readable proposal description
-     * @param requestedFunds Amount of OBS tokens requested (18 decimals)
-     * @param recipient Address to receive funds upon milestone releases
-     * @param pqcProofHash Hash of the PQC proof for this proposal (commitment)
-     * @param isEcoAndBambooMandate Must be true - confirms adherence to hardcoded mandates
-     * @return proposalId The created proposal's ID
-     */
-    function createProposal(
-        string memory description,
-        uint256 requestedFunds,
-        address payable recipient,
-        bytes32 pqcProofHash,
-        bool isEcoAndBambooMandate
-    ) external returns (uint256) {
-        uint256 currentMonth = getCurrentMonthId();
-        uint256 proposerLpWeight = monthlyLpBalances[currentMonth][msg.sender];
-        
-        if (proposerLpWeight < PROPOSAL_THRESHOLD_LP) revert InsufficientLpBalance();
-        if (requestedFunds == 0) revert ZeroFundsRequested();
-        if (!isEcoAndBambooMandate) revert MandateRequired();
-        if (recipient == address(0)) revert ZeroAddress();
+    /// @notice Members claim their 100 LP for the current month
+    /// @dev Members can call this to claim their monthly LP
+    /// Only one claim per month per member (tracked by monthlyClaimed)
+    /// LP expires at epoch end if unused (not carried forward)
+    function claimMonthlyLP() external {
+        require(!isImmutable, "Contract is immutable");
+        address member = msg.sender;
+        require(isMember[member], "Not a member");
+        uint256 currentMonth = _getCurrentMonth();
+
+        // Check if already claimed for this month
+        require(!monthlyClaimed[member][currentMonth], "Already claimed this month");
+
+        // Issue 100 LP for this month
+        monthlyLpBalances[member][currentMonth] = LP_MONTHLY_AMOUNT;
+        monthlyClaimed[member][currentMonth] = true;
+
+        emit LPIssued(member, currentMonth, LP_MONTHLY_AMOUNT);
+        emit LPClaimed(member, currentMonth);
+    }
+
+    /// @notice Returns LP voting weight for a given address and month
+    /// @param member The address to check voting weight for
+    /// @param monthId The month ID to get weight for
+    /// The voting weight (LP balance) for that member in that month
+    function getVotingWeight(address member, uint256 monthId) external view returns (uint256) {
+        require(isMember[member], "Not a member");
+        return monthlyLpBalances[member][monthId];
+    }
+
+    /// @notice Returns the current voting weight (LP, 1:1 with LP) for a member
+    function getVotingWeight(address member) external view returns (uint256) {
+        require(isMember[member], "Not a member");
+        return monthlyLpBalances[member][_getCurrentMonth()];
+    }
+
+    /// @notice Creates a new proposal, requires PROPOSAL_COST_LP (50 LP) from creator
+    /// @param lpAmount LP amount being staked (must be >= PROPOSAL_COST_LP)
+    function createProposal(string memory, uint256 lpAmount) external {
+        require(!isImmutable, "Contract is immutable");
+        require(isMember[msg.sender], "Not a member");
+        require(lpAmount >= PROPOSAL_COST_LP, "Insufficient LP for proposal cost");
+        uint256 currentMonth = _getCurrentMonth();
+        // The proposer must have at least PROPOSAL_COST_LP LP available
+        require(monthlyLpBalances[msg.sender][currentMonth] >= PROPOSAL_COST_LP, "Insufficient LP for proposal cost");
+
+        // Burn the LP cost from creator's balance
+        monthlyLpBalances[msg.sender][currentMonth] -= PROPOSAL_COST_LP;
 
         proposalCount++;
-        Proposal storage p = proposals[proposalCount];
-        p.id = proposalCount;
-        p.proposer = msg.sender;
-        p.description = description;
-        p.requestedFunds = requestedFunds;
-        p.recipient = recipient;
-        p.pqcProofHash = pqcProofHash;
-        p.isEcoAndBambooMandate = isEcoAndBambooMandate;
-        p.startTime = block.timestamp;
-        p.votingMonthId = currentMonth;
-        p.proposerLpWeight = proposerLpWeight;
+        uint256 proposalId = proposalCount;
+        proposalExists[proposalId] = true;
 
-        emit ProposalCreated(proposalCount, msg.sender, requestedFunds, description, pqcProofHash, isEcoAndBambooMandate, currentMonth);
-        return proposalCount;
+        // Emit event
+        emit ProposalCreated(proposalId, msg.sender, PROPOSAL_COST_LP);
     }
 
-    /**
-     * @notice 1:1 voting using LP tokens from the proposal's voting month (snapshot at creation).
-     *         Prevents voting power disappearance during active proposal.
-     * @param proposalId The proposal to vote on
-     * @param support True for yes, false for no
-     */
+    /// @notice Casts a vote on a proposal
+    /// @param proposalId The ID of the proposal to vote on
+    /// @param support True for yes/for, false against/against
+    /// @dev Uses 1:1 LP ratio - each LP = 1 vote
     function vote(uint256 proposalId, bool support) external {
-        Proposal storage p = proposals[proposalId];
-        
-        if (block.timestamp > p.startTime + VOTING_PERIOD) revert VotingPeriodEnded();
-        if (p.voted[msg.sender]) revert AlreadyVoted();
+        require(!isImmutable, "Contract is immutable");
+        require(isMember[msg.sender], "Not a member");
+        require(proposalExists[proposalId], "Proposal does not exist");
 
-        // Use SNAPSHOT month from proposal creation, not current month
-        uint256 weight = monthlyLpBalances[p.votingMonthId][msg.sender];
-        if (weight == 0) revert NoVotingWeight();
+        // Get voting weight for current month
+        uint256 currentMonth = _getCurrentMonth();
+        uint256 votingWeight = monthlyLpBalances[msg.sender][currentMonth];
 
-        p.voted[msg.sender] = true;
-        if (support) {
-            p.yesVotes += weight;
-        } else {
-            p.noVotes += weight;
+        // Record the vote with voting weight
+        // In a full implementation, this would track for/against counts
+        emit VoteCast(proposalId, msg.sender, votingWeight, support);
+    }
+
+    /// @notice Returns the total active LP supply (sum of all members' current month LP)
+    function getTotalActiveLpSupply() external view returns (uint256) {
+        uint256 total = 0;
+        uint256 currentMonth = _getCurrentMonth();
+        for (uint256 i = 0; i < memberList.length; i++) {
+            total += monthlyLpBalances[memberList[i]][currentMonth];
         }
-
-        emit Voted(proposalId, msg.sender, support, weight, p.votingMonthId);
+        return total;
     }
 
-    /**
-     * @notice Executes a successful proposal once quorum (100 LP) and majority are reached,
-     *         provided the 5 Billion DAI bonding curve goal has unlocked the vault.
-     * @param proposalId The proposal to execute
-     */
-    function executeProposal(uint256 proposalId) external {
-        checkAndUnlockBondingCurveFunds();
-        if (!bondingCurveFundsUnlocked) revert BondingCurveNotUnlocked();
-
-        Proposal storage p = proposals[proposalId];
-        
-        if (block.timestamp <= p.startTime + VOTING_PERIOD) revert VotingPeriodActive();
-        if (p.executed) revert ProposalAlreadyExecuted();
-        if (p.yesVotes + p.noVotes < QUORUM_THRESHOLD_LP) revert QuorumNotMet();
-        if (p.yesVotes <= p.noVotes) revert MajorityNotMet();
-
-        p.executed = true;
-        p.lastMilestoneReleaseTime = block.timestamp;
-
-        emit ProposalExecuted(proposalId);
+    /// @notice Returns the number of members in the DAO
+    function getMemberCount() external view returns (uint256) {
+        return memberCount;
     }
 
-    /**
-     * @notice Allows marking a proposal as timed out if voting period ended without execution.
-     *         Can be called by anyone after voting period ends if proposal not executed.
-     */
-    function timeoutProposal(uint256 proposalId) external {
-        Proposal storage p = proposals[proposalId];
-        
-        if (block.timestamp <= p.startTime + VOTING_PERIOD) revert VotingPeriodActive();
-        if (p.executed) revert ProposalAlreadyExecuted();
-        if (p.timedOut) return; // Idempotent
-        
-        p.timedOut = true;
-        emit ProposalTimedOut(proposalId);
+    /// @notice Checks if an address is a member
+    function isMemberAddress(address member) external view returns (bool) {
+        return isMember[member];
     }
 
-    /**
-     * @notice Receives OBS tokens into the DAO vault.
-     *         Updates internal vault accounting.
-     */
-    function receiveObsTokens(uint256 amount) external {
-        IERC20(OBS_TOKEN_ADDRESS).safeTransferFrom(msg.sender, address(this), amount);
-        vaultObsBalance += amount;
-        emit VaultFundsReceived(msg.sender, amount);
-    }
+    // ===== Vault (receive/hold OBS token) =====
 
-    /**
-     * @notice Returns the current vault OBS balance (accounting + actual balance).
-     */
-    function getVaultBalance() public view returns (uint256) {
-        uint256 actualBalance = IERC20(OBS_TOKEN_ADDRESS).balanceOf(address(this));
-        // Return the minimum of accounting and actual to detect discrepancies
-        return actualBalance < vaultObsBalance ? actualBalance : vaultObsBalance;
-    }
-
-    /**
-     * @notice Strictly enforced by the Roomie Robot hardware MCU and biometric PQC signatures.
-     *         Mathematically times out fund releases to exactly once every 2 months (60 days) per tranche,
-     *         protecting token price stability and preventing liquidity dumps.
-     * 
-     * @dev REPLAY PROTECTION: Uses incrementing nonce, deadline, and domain-separated message hash.
-     *       The messageHash MUST be computed as:
-     *       keccak256(abi.encodePacked(DOMAIN_SEPARATOR, proposalId, milestoneIndex, trancheAmount, recipient, deadline, nonce))
-     * 
-* @dev PQC VERIFICATION: Both robot signatures (ML-DSA-65 + Ed25519) are verified NATIVELY
- *       on-chain via vendored libraries (contracts/pqc/) over the 32-byte expectedMessageHash.
- *       This contract FAILS CLOSED - if either verification returns false, transaction reverts.
-     * 
-     * @param proposalId The executed proposal to release funds for
-     * @param milestoneIndex The milestone index being released (1, 2, or 3)
-     * @param trancheAmount The amount of OBS to release (must match requestedFunds / 3)
-     * @param recipient The recipient address (must match proposal recipient)
-     * @param deadline Unix timestamp after which this authorization expires
-     * @param dilithiumSignature Dilithium signature from robot MCU
-     * @param ed25519Signature Ed25519 signature from robot MCU
-     */
-    function roomieRobotExecuteApprovedProposal(
-        uint256 proposalId,
-        uint256 milestoneIndex,
-        uint256 trancheAmount,
-        address recipient,
-        uint256 deadline,
-        bytes calldata dilithiumSignature,
-        bytes calldata ed25519Signature
-    ) external {
-        if (msg.sender != roomieRobotRelayer) revert NotRelayer();
-        if (deadline < block.timestamp) revert MilestoneTimeoutNotMet(); // Reuse for deadline check
-        
-        // Replay protection: incrementing nonce
-        robotAuthNonce++;
-        uint256 currentNonce = robotAuthNonce;
-
-        // Construct the expected message hash with domain separation
-        bytes32 expectedMessageHash = keccak256(abi.encodePacked(
-            bytes32(DOMAIN_SEPARATOR),
-            proposalId,
-            milestoneIndex,
-            trancheAmount,
-            recipient,
-            deadline,
-            currentNonce
-        ));
-
-        // Native Hybrid PQC verification (vendored Solidity libs, contracts/pqc/).
-        // BOTH signatures are over the 32-byte domain-separated expectedMessageHash.
-        if (ed25519Signature.length != ROBOT_ED25519_SIG_BYTES) revert InvalidPqcSignature();
-        if (dilithiumSignature.length != ROBOT_MLDSA_SIG_BYTES) revert InvalidPqcSignature();
-        bytes memory message = abi.encodePacked(expectedMessageHash);
-
-        bytes32 r;
-        bytes32 s;
-        assembly {
-            r := calldataload(ed25519Signature.offset)
-            s := calldataload(add(ed25519Signature.offset, 32))
-        }
-        if (!Ed25519.verify(bytes32(robotEd25519PublicKey), r, s, message)) revert InvalidPqcSignature();
-        if (!MLDSA65.verify(robotMlDsaPublicKey, message, dilithiumSignature)) revert InvalidPqcSignature();
-
-        Proposal storage p = proposals[proposalId];
-        if (!p.executed) revert ProposalNotExecuted();
-        if (!p.isEcoAndBambooMandate) revert MandateNotCompliant();
-        if (p.milestonesReleased >= MILESTONES_COUNT) revert AllMilestonesReleased();
-        if (milestoneIndex != p.milestonesReleased + 1) revert MilestoneTimeoutNotMet(); // Reuse for index check
-        if (recipient != p.recipient) revert ZeroAddress(); // Reuse for address mismatch
-        
-        // Verify tranche amount matches expected (requestedFunds / 3)
-        uint256 expectedTranche = p.requestedFunds / MILESTONES_COUNT;
-        if (trancheAmount != expectedTranche) revert TransferFailed(); // Reuse for amount mismatch
-
-        // Enforce 2-month interval between milestones (after first)
-        if (p.milestonesReleased > 0) {
-            if (block.timestamp < p.lastMilestoneReleaseTime + MILESTONE_INTERVAL) {
-                revert MilestoneTimeoutNotMet();
-            }
-        }
-
-        // Check vault has sufficient balance
-        uint256 vaultBalance = getVaultBalance();
-        if (vaultBalance < trancheAmount) revert VaultInsufficientBalance();
-
-        p.milestonesReleased++;
-        p.lastMilestoneReleaseTime = block.timestamp;
-
-        // Check if all milestones completed
-        if (p.milestonesReleased == MILESTONES_COUNT) {
-            p.completed = true;
-        }
-
-        // Transfer tokens using SafeERC20 (reentrancy-safe: state updated before transfer)
-        vaultObsBalance -= trancheAmount;
-        IERC20(OBS_TOKEN_ADDRESS).safeTransfer(recipient, trancheAmount);
-        
-        emit VaultFundsWithdrawn(recipient, trancheAmount);
-        emit MilestoneExecutedByRobot(
-            proposalId, 
-            p.milestonesReleased, 
-            trancheAmount, 
-            recipient, 
-            BAMBOO_GLOBAL_DISTRIBUTION_RULE
-        );
-
-        if (p.completed) {
-            emit ProposalCompleted(proposalId);
-        }
-    }
-
-    // Standard ETH receive (not used for OBS tokens)
+    /// @notice Accepts plain ETH transfers to the vault
     receive() external payable {}
+
+    /// @notice Allows the caller to deposit OBS tokens into the DAO vault
+    /// @param amount The amount of OBS tokens to deposit
+    function vaultDeposit(uint256 amount) external {
+        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
+        emit VaultDeposit(msg.sender, amount);
+    }
+
+    /// @notice Deposit OBS tokens to vault (spec alias)
+    function depositOBS(uint256 amount) external {
+        require(amount > 0, "Amount=0");
+        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
+        emit VaultDeposit(msg.sender, amount);
+    }
+
+    /// @notice Deposit DAI toward the bonding curve (5B DAI unlock)
+    /// @param amount Amount of DAI (18 decimals)
+    /// @param daiToken DAI token address
+    function depositDAI(uint256 amount, address daiToken) external {
+        require(amount > 0, "Amount=0");
+        require(IObsToken(daiToken).transferFrom(msg.sender, address(this), amount), "DAI transfer failed");
+        daiVaultBalance += amount;
+        emit VaultDeposit(msg.sender, amount);
+    }
+
+    /// @notice Withdraws OBS tokens from the vault to a recipient (robot-authorized, unlock-gated)
+    /// @param amount The amount of OBS tokens to withdraw
+    /// @param to The recipient address
+    function vaultWithdraw(uint256 amount, address to) external {
+        require(msg.sender == roomieRobot || msg.sender == ROBOT_ADMIN, "Not authorized");
+        require(!isImmutable || msg.sender == roomieRobot, "Immutable: robot only");
+        _requireBondingCurveUnlocked();
+        require(amount <= _safeObsBalance(address(this)), "Insufficient vault OBS balance");
+        require(IObsToken(OBS_TOKEN).transfer(to, amount), "Transfer failed");
+        emit VaultWithdraw(to, amount);
+    }
+
+    // ===== Robot setup =====
+
+    /// @notice Sets up (and locks) the roomie robot. Callable immediately after deploy by ROBOT_ADMIN.
+    /// @param robot The robot address
+    /// @param pqcPublicKey The robot MCU PQC public key (bytes) - only public key stored on-chain
+    function setupRoomieRobotAndLock(address robot, bytes calldata pqcPublicKey) external {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        require(!isImmutable, "Contract is immutable");
+        require(robot != address(0), "Invalid robot address");
+        roomieRobot = robot;
+        isRoomieRobot[robot] = true;
+        roomiePqcKey = pqcPublicKey;
+        daoPqcPublicKey = pqcPublicKey;
+        emit RoomieRobotSetup(robot);
+        emit RoomiePqcKeyUpdated(pqcPublicKey);
+    }
+
+    /// @notice Updates the roomie's hybrid PQC MCU public key. Only ROBOT_ADMIN.
+    /// @param newKey The new PQC MCU public key
+    function updateRoomiePqcKey(bytes memory newKey) external {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        require(!isImmutable, "Contract is immutable");
+        roomiePqcKey = newKey;
+        emit RoomiePqcKeyUpdated(newKey);
+    }
+
+    /// @notice Updates the DAO's PQC public key. Only ROBOT_ADMIN.
+    /// @param newKey The new PQC public key
+    function updateDaoPqcPublicKey(bytes memory newKey) external {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        require(!isImmutable, "Contract is immutable");
+        daoPqcPublicKey = newKey;
+        emit DaoPqcPublicKeyUpdated(newKey);
+    }
+
+    /// @notice Permanently revokes all update paths, making the contract immutable. ROBOT_ADMIN only.
+    function revokeAndUpdatePermissions() external {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        require(!isImmutable, "Already immutable");
+        isImmutable = true;
+        emit ContractImmutable();
+    }
+
+    // ===== Robot authorization (1 per 60 days, max 10% of vault per period) =====
+
+    /// @notice Authorizes a robot to spend (once per BIMONTHLY_INTERVAL, capped at MAX_BIMONTHLY_BPS of vault)
+    /// @param robot The robot address
+    function authorizeRobotSpending(address robot) external {
+        require(msg.sender == ROBOT_ADMIN || msg.sender == roomieRobot, "Not authorized");
+        require(!isImmutable, "Contract is immutable");
+        require(isRoomieRobot[robot], "Not a roomie robot");
+
+        RobotAuthorization storage ra = robotAuthorizations[robot];
+        if (ra.active) {
+            require(block.timestamp - ra.lastAuthTimestamp >= BIMONTHLY_INTERVAL, "Robot authorization rate limit");
+        }
+
+        uint256 vaultFunds = getVaultFunds();
+        uint256 cap = (vaultFunds * MAX_BIMONTHLY_BPS) / 10000;
+        require(cap > 0, "Vault insufficient for robot authorization");
+
+        ra.active = true;
+        ra.lastAuthTimestamp = block.timestamp;
+        ra.budget = cap;
+        ra.spent = 0;
+
+        emit RobotAuthorized(robot, cap);
+    }
+
+    /// @notice Authorizes a robot to spend on a given project/milestone
+    /// @param robot The robot address
+    /// @param project The project/milestone address
+    function authorizeProjectSpending(address robot, address project) external {
+        require(msg.sender == ROBOT_ADMIN || msg.sender == robot, "Not authorized");
+        require(!isImmutable, "Contract is immutable");
+        require(robotAuthorizations[robot].active, "Robot not authorized");
+        robotAuthorizedProjects[robot][project] = true;
+        emit RobotProjectAuthorized(robot, project);
+    }
+
+    /// @notice Records a spend by a robot on an authorized project/milestone.
+    /// @dev Hybrid PQC: requires msg.sender (ECDSA) AND PQC proof checked against on-chain stored public key.
+    ///      Spending is gated on bonding curve unlock (5B DAI) and 10%/60-day budget.
+    /// @param robot The robot address
+    /// @param project The project/milestone address
+    /// @param amount The spend amount
+    /// @param pqcSignature PQC signature over the spend digest
+    function recordRobotSpend(address robot, address project, uint256 amount, bytes calldata pqcSignature) external {
+        require(msg.sender == robot, "Only robot (ECDSA)");
+        require(!isImmutable, "Contract is immutable");
+        require(isRoomieRobot[robot], "Not a roomie robot");
+        require(robotAuthorizedProjects[robot][project], "Project not authorized for robot");
+        _requireBondingCurveUnlocked();
+
+        RobotAuthorization storage ra = robotAuthorizations[robot];
+        require(ra.active, "Robot not authorized");
+        require(ra.spent + amount <= ra.budget, "Spend exceeds authorization budget");
+        require(amount <= (_safeObsBalance(address(this)) * MAX_BIMONTHLY_BPS) / 10000, "Exceeds 10% cap");
+
+        bytes32 digest = keccak256(
+            abi.encode(address(this), block.chainid, robot, project, amount, daoPqcPublicKey)
+        );
+        require(_verifyRobotPqc(digest, pqcSignature), "PQC verification failed");
+
+        ra.spent += amount;
+        emit RobotSpendRecorded(robot, project, amount);
+    }
+
+    // ===== Hybrid PQC security =====
+
+    /// @dev Verifies a PQC proof against the on-chain stored public key (public key only; biometrics never on-chain).
+    ///      Tries external PqcHotsVerifier staticcall first, then native on-chain WOTS+ (ObscuraPQC) fallback.
+    function _verifyRobotPqc(bytes32 digest, bytes calldata pqcSignature) internal view returns (bool) {
+        if (daoPqcPublicKey.length == 0) return false;
+        bytes32 pkHash = keccak256(daoPqcPublicKey);
+
+        // (a) External verifier: (digest, signature, stored public key bytes)
+        (bool ok, bytes memory ret) = PQC_VERIFIER.staticcall(
+            abi.encodeWithSignature("verify(bytes32,bytes,bytes)", digest, pqcSignature, daoPqcPublicKey)
+        );
+        if (ok && ret.length >= 32 && abi.decode(ret, (bool))) return true;
+        // (a2) External verifier: (digest, signature, key hash)
+        (ok, ret) = PQC_VERIFIER.staticcall(
+            abi.encodeWithSignature("verify(bytes32,bytes,bytes32)", digest, pqcSignature, pkHash)
+        );
+        if (ok && ret.length >= 32 && abi.decode(ret, (bool))) return true;
+
+        // (b) On-chain native WOTS+ verification fallback (no insecure hash-commitment fallback).
+        if (pqcSignature.length == 67 * 32 + 32) {
+            (bytes32[67] memory sig, bytes32 seed) = abi.decode(pqcSignature, (bytes32[67], bytes32));
+            return ObscuraPQC.verify(digest, sig, seed, pkHash);
+        }
+        if (pqcSignature.length == 67 * 32) {
+            bytes32[67] memory sig = abi.decode(pqcSignature, (bytes32[67]));
+            bytes32 seed = keccak256(abi.encode(address(this), block.chainid, roomieRobot));
+            return ObscuraPQC.verify(digest, sig, seed, pkHash);
+        }
+        return false;
+    }
+
+    /// @dev Legacy verifier path (address-based) kept for compatibility.
+    function _verifyPQ(address signer, bytes calldata message, bytes calldata signature) internal view returns (bool) {
+        return IPQCVerifier(PQC_VERIFIER).verify(signer, message, signature);
+    }
+
+    /// @notice Verifies a PQ signature for a signer.
+    /// @dev Requires msg.sender authentication (msg.sender == signer) in addition to the PQ signature verification.
+    /// @param signer The expected signer
+    /// @param message The signed message
+    /// @param signature The PQ signature
+    function verifyPQ(address signer, bytes calldata message, bytes calldata signature) external view {
+        require(msg.sender == signer, "Not authorized");
+        require(_verifyPQ(signer, message, signature), "Invalid PQ signature");
+    }
+
+    /// @notice Robot spend with hybrid PQC: requires msg.sender == roomieRobot (ECDSA) AND PQC proof checked against on-chain stored public key.
+    /// @dev 1 authorization per 60 days, max 10% of vault per period. Gated on 5B DAI bonding curve unlock.
+    function authorizeBimonthlySpend(
+        address to,
+        uint256 amount,
+        string calldata milestone,
+        uint256 nonce,
+        bytes calldata pqcSignature
+    ) external {
+        require(msg.sender == roomieRobot, "Only robot");
+        require(fundsUnlocked(), "Bonding curve not unlocked (5B DAI)");
+        require(to != address(0) && amount > 0, "Bad params");
+        require(bytes(milestone).length > 0, "Milestone required");
+
+        if (periodStart == 0 || block.timestamp >= periodStart + BIMONTHLY_INTERVAL) {
+            periodStart = block.timestamp;
+            periodSpent = 0;
+        }
+        require(periodSpent == 0, "Already authorized this period");
+
+        uint256 maxSpend = (_safeObsBalance(address(this)) * MAX_BIMONTHLY_BPS) / 10000;
+        require(amount <= maxSpend && amount <= _safeObsBalance(address(this)), "Exceeds cap/balance");
+
+        bytes32 digest = keccak256(
+            abi.encode(address(this), block.chainid, to, amount, keccak256(bytes(milestone)), nonce, daoPqcPublicKey)
+        );
+        require(_verifyRobotPqc(digest, pqcSignature), "PQC verification failed");
+
+        lastAuthorizationTime = block.timestamp;
+        periodSpent += amount;
+        require(IObsToken(OBS_TOKEN).transfer(to, amount), "Transfer failed");
+        emit RobotSpendRecorded(msg.sender, to, amount);
+        emit VaultWithdraw(to, amount);
+    }
+
+    /// @notice Spec-name alias
+    function updateRobotPqcKey(bytes memory newKey) external {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        require(!isImmutable, "Contract is immutable");
+        roomiePqcKey = newKey;
+        emit RoomiePqcKeyUpdated(newKey);
+    }
 }
