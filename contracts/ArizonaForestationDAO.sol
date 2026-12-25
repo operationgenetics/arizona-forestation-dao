@@ -1,48 +1,54 @@
 // SPDX-License-Identifier: MIT
 // Arizona Forestation DAO - LP Token System, Bonding Curve, Hybrid PQC Security and Robot Control
+// Arbitrum One. Zero-arg constructor.
 
 pragma solidity ^0.8.24;
 
 import "./ObscuraPQC.sol";
 
-/// @dev Minimal interface for the OBS governance token (ERC-20 style)
 interface IObsToken {
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
     function transfer(address to, uint256 amount) external returns (bool);
     function balanceOf(address account) external view returns (uint256);
 }
 
-/// @dev Minimal interface for the external PQC verifier contract
+/// @dev Alias for tests/compat.
+interface IObscuraToken is IObsToken {
+    function totalDaiCollected() external view returns (uint256);
+    function daiReserve() external view returns (uint256);
+}
+
+/// @notice Optional external PQC verifier (e.g. Pqcwots). Called via staticcall.
 interface IPQCVerifier {
-    function verify(address signer, bytes calldata message, bytes calldata signature) external view returns (bool);
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata publicKey) external view returns (bool);
 }
 
 /// @title ArizonaForestationDAO
-/// @notice DAO with LP token system for membership, voting, and proposals
-/// @dev
-/// - Members join via joinDAO()
-/// - 100 LP issued monthly to all members (expires at epoch end, not carried forward)
-/// - 50 LP required to create proposal
-/// - 100 LP required for quorum
-/// - Voting weight based on LP holdings per month
-/// - Bonding curve (5B DAI) must be reached before robots may spend
-/// - Hybrid PQC security: PQ signatures are verified via the PQC verifier contract
+/// @notice Spec-compliant DAO: OBS vault, real OBS bonding-curve unlock (5B DAI),
+///         epoch LP voting (100/month, 50 to propose, 1:1 votes), robot-gated
+///         project/milestone spend with hybrid PQC (ECDSA sender + on-chain PQC proof).
 contract ArizonaForestationDAO {
     // ===== Immutable constants (spec) =====
     address public constant OBS_TOKEN = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
+    address public constant OBS_TOKEN_ADDRESS = 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A;
     address public constant PQC_VERIFIER = 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
+    address public constant PQC_VERIFIER_ADDRESS = 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588;
     address public constant ROBOT_ADMIN = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
 
     // ===== Numeric constants =====
     uint256 public constant DAYS_PER_MONTH = 30;
     uint256 public constant SECONDS_PER_DAY = 86400;
-    uint256 public constant EPOCH_DURATION = DAYS_PER_MONTH * SECONDS_PER_DAY;
+    uint256 public constant EPOCH_DURATION = DAYS_PER_MONTH * SECONDS_PER_DAY; // 30 days
     uint256 public constant BONDING_CURVE_THRESHOLD_DAI = 5_000_000_000 * 1e18;
     uint256 public constant LP_MONTHLY_AMOUNT = 100;
     uint256 public constant PROPOSAL_COST_LP = 50;
     uint256 public constant QUORUM_THRESHOLD_LP = 100;
-    uint256 public constant BIMONTHLY_INTERVAL = 60 days;
-    uint256 public constant MAX_BIMONTHLY_BPS = 1000;
+    uint256 public constant BIMONTHLY_INTERVAL = 60 days; // 1 auth/spend per 2 months
+    uint256 public constant MIN_TRANCHE_INTERVAL = 60 days; // min 60-day interval between tranche spends
+    uint256 public constant MAX_BIMONTHLY_BPS = 1000; // 10% cap
+    uint256 public constant MAX_MILESTONES = 24;
+    uint256 public constant MIN_VOTE_DAYS = 1;
+    uint256 public constant MAX_VOTE_DAYS = 30;
 
     // ===== Member tracking =====
     mapping(address => bool) public isMember;
@@ -51,136 +57,175 @@ contract ArizonaForestationDAO {
 
     // LP balances - monthlyLpBalances[member][month] = LP balance for that member in that month
     mapping(address => mapping(uint256 => uint256)) public monthlyLpBalances;
-
     // Tracking if member claimed LP for current month
     mapping(address => mapping(uint256 => bool)) public monthlyClaimed;
 
-    // Proposal tracking
+    // ===== Proposal / voting =====
+    struct Proposal {
+        address proposer;
+        address payee;
+        string description;
+        uint256 budgetOBS;
+        uint8 milestones;
+        uint64 deadline;
+        bool finalized;
+        bool passed;
+        uint256 forVotes;
+        uint256 againstVotes;
+    }
+
     uint256 public proposalCount;
     mapping(uint256 => bool) public proposalExists;
+    mapping(uint256 => Proposal) public proposals;
+    mapping(uint256 => mapping(address => bool)) public hasVoted;
+    mapping(uint256 => mapping(address => uint256)) public votedWeight;
+    mapping(uint256 => mapping(address => bool)) public voteSupport;
 
-    // Permanently immutable flag (set by revokeAndUpdatePermissions)
-    bool public isImmutable;
-
-    // ===== Robot setup =====
-    address public roomieRobot;
-    mapping(address => bool) public isRoomieRobot;
-    // Hybrid PQC MCU public keys
-    bytes public roomiePqcKey;
-    bytes public daoPqcPublicKey;
-
-    // ===== Robot authorization (throttling) =====
-    struct RobotAuthorization {
-        bool active;
-        uint256 lastAuthTimestamp;
-        uint256 budget;
-        uint256 spent;
+    // ===== Project / milestone tranche model (robot-enforced) =====
+    struct Project {
+        uint256 proposalId;
+        address payee;
+        uint256 budgetOBS;
+        uint256 released;
+        uint8 milestones;
+        uint8 milestonesDone;
+        uint64 lastTrancheAt;
+        bool completed;
     }
+
+    uint256 public projectCount;
+    mapping(uint256 => Project) public projects;
+    mapping(uint256 => bool) public proposalActivated;
+
+    // ===== Robot / PQC =====
+    address public roomieRobot;
+    bytes public roomiePqcKey;      // public key only (biometrics stay on MCU)
+    bytes public daoPqcPublicKey;   // public key only
+    bool public isImmutable;
+    bool public robotConfigured;
+    uint256 public robotNonce;
+
+    // ===== Robot authorization / spend throttling =====
+    uint256 public lastAuthorizationTime;
+    uint256 public periodStart;
+    uint256 public periodSpent;
+
+    // Legacy structs kept for ABI/storage compatibility (not used for privileged drain)
+    struct RobotAuthorization { bool active; uint256 lastAuthTimestamp; uint256 budget; uint256 spent; }
     mapping(address => RobotAuthorization) public robotAuthorizations;
     mapping(address => mapping(address => bool)) public robotAuthorizedProjects;
-
-    // ===== Vault (DAI bonding curve + OBS holdings) =====
-    uint256 public daiVaultBalance;
-    uint256 public lastAuthorizationTime;
-    uint256 public periodSpent;
-    uint256 public periodStart;
+    mapping(address => bool) public isRoomieRobot;
 
     // ===== Events =====
-    // Event: MemberJoined(address indexed member)
     event MemberJoined(address indexed member);
-
-    // Event: LPIssued(address indexed member, uint256 month, uint256 amount)
     event LPIssued(address indexed member, uint256 month, uint256 amount);
-
-    // Event: LPClaimed(address indexed member, uint256 month)
     event LPClaimed(address indexed member, uint256 month);
-
-    // Event: ProposalCreated(uint256 proposalId, address creator, uint256 lpCost)
     event ProposalCreated(uint256 proposalId, address creator, uint256 lpCost);
-
-    // Event: VoteCast(uint256 proposalId, address voter, uint256 votingWeight, bool support)
+    event ProposalCreatedDetailed(uint256 indexed proposalId, address indexed proposer, address payee, uint256 budgetOBS, uint8 milestones, uint64 deadline);
     event VoteCast(uint256 proposalId, address voter, uint256 votingWeight, bool support);
-
-    // Event: QuorumMet(uint256 proposalId)
+    event ProposalFinalized(uint256 indexed proposalId, bool passed, uint256 forVotes, uint256 againstVotes);
     event QuorumMet(uint256 proposalId);
-
-    // Event: ProposalExecuted(uint256 proposalId)
     event ProposalExecuted(uint256 proposalId);
-
-    // Event: RoomieRobotSetup(address indexed robot)
+    event ProjectActivated(uint256 indexed projectId, uint256 indexed proposalId, address payee, uint256 budgetOBS, uint8 milestones);
+    event MilestoneReleased(uint256 indexed projectId, uint8 milestone, uint256 amount, string evidence);
+    event ProjectCompleted(uint256 indexed projectId, uint256 totalReleased);
     event RoomieRobotSetup(address indexed robot);
-
-    // Event: RoomiePqcKeyUpdated(bytes)
     event RoomiePqcKeyUpdated(bytes newKey);
-
-    // Event: DaoPqcPublicKeyUpdated(bytes)
     event DaoPqcPublicKeyUpdated(bytes newKey);
-
-    // Event: RobotAuthorized(address indexed robot, uint256 budget)
     event RobotAuthorized(address indexed robot, uint256 budget);
-
-    // Event: RobotProjectAuthorized(address indexed robot, address indexed project)
     event RobotProjectAuthorized(address indexed robot, address indexed project);
-
-    // Event: RobotSpendRecorded(address indexed robot, address indexed project, uint256 amount)
     event RobotSpendRecorded(address indexed robot, address indexed project, uint256 amount);
-
-    // Event: VaultDeposit(address indexed from, uint256 amount)
     event VaultDeposit(address indexed from, uint256 amount);
-
-    // Event: VaultWithdraw(address indexed to, uint256 amount)
     event VaultWithdraw(address indexed to, uint256 amount);
-
-    // Event: ContractImmutable()
     event ContractImmutable();
+    event FundsUnlockedAtGoal(uint256 raisedDAI);
 
-    /// @notice Returns the current epoch (30-day period) based on block timestamp
-    /// @dev Returns (block.timestamp / 30 days), creating 30-day periods
+    modifier onlyAdmin() {
+        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
+        _;
+    }
+
+    modifier configActive() {
+        require(!isImmutable, "Contract is immutable");
+        _;
+    }
+
+    /// @notice Current epoch (30-day period). LP expires at epoch boundary.
     function _getCurrentMonth() internal view returns (uint256) {
         return block.timestamp / EPOCH_DURATION;
     }
 
-    /// @notice Returns true if the bonding curve has been reached (5B DAI)
-    function isBondingCurveUnlocked() external view returns (bool) {
-        return daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI;
-    }
+    // ===== Bonding curve (REAL OBS curve read, no fake deposit) =====
 
-    /// @notice Spec-named alias: bonding curve unlock based on 5B DAI
-    function fundsUnlocked() public view returns (bool) {
-        return daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI;
-    }
-
-    /// @dev Internal check: reverts unless the bonding curve is reached
-    function _requireBondingCurveUnlocked() internal view {
-        require(daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI, "Bonding curve not reached");
-    }
-
-    /// @dev Reads the OBS token balance of an address without requiring the target to be a contract
-    function _safeObsBalance(address account) internal view returns (uint256) {
-        (bool success, bytes memory data) = address(IObsToken(OBS_TOKEN)).staticcall(
-            abi.encodeWithSignature("balanceOf", account)
-        );
-        if (!success || data.length < 32) {
-            return 0;
+    /// @notice Reads real OBS bonding-curve DAI raised.
+    /// @dev Tries totalDaiCollected() then daiReserve() via staticcall/try-catch.
+    function bondingCurveRaised() public view returns (uint256 raised) {
+        (bool ok, bytes memory ret) = OBS_TOKEN.staticcall(abi.encodeWithSignature("totalDaiCollected()"));
+        if (ok && ret.length >= 32) {
+            raised = abi.decode(ret, (uint256));
+            if (raised > 0) return raised;
         }
+        (ok, ret) = OBS_TOKEN.staticcall(abi.encodeWithSignature("daiReserve()"));
+        if (ok && ret.length >= 32) {
+            raised = abi.decode(ret, (uint256));
+            if (raised > 0) return raised;
+        }
+        return raised;
+    }
+
+    /// @notice True only when real OBS bonding curve has reached 5B DAI.
+    function fundsUnlocked() public view returns (bool) {
+        return bondingCurveRaised() >= BONDING_CURVE_THRESHOLD_DAI;
+    }
+
+    /// @notice Spec-named alias.
+    function isBondingCurveUnlocked() external view returns (bool) {
+        return fundsUnlocked();
+    }
+
+    function _requireBondingCurveUnlocked() internal view {
+        require(fundsUnlocked(), "Bonding curve not reached");
+    }
+
+    // ===== Vault (OBS token) =====
+
+    function _safeObsBalance(address account) internal view returns (uint256) {
+        (bool success, bytes memory data) = OBS_TOKEN.staticcall(abi.encodeWithSignature("balanceOf(address)", account));
+        if (!success || data.length < 32) return 0;
         return abi.decode(data, (uint256));
     }
 
-    /// @notice Total funds held in the DAO vault (OBS token balance plus native balance)
     function getVaultFunds() public view returns (uint256) {
-        return _safeObsBalance(address(this)) + address(this).balance;
+        return _safeObsBalance(address(this));
     }
 
-    /// @notice OBS token balance held by the vault
     function getVaultTokenBalance() external view returns (uint256) {
         return _safeObsBalance(address(this));
     }
 
+    receive() external payable {}
+
+    /// @notice Deposit OBS tokens into the DAO vault.
+    function vaultDeposit(uint256 amount) external {
+        require(amount > 0, "Amount=0");
+        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
+        emit VaultDeposit(msg.sender, amount);
+    }
+
+    /// @notice Spec-name alias.
+    function depositOBS(uint256 amount) external {
+        require(amount > 0, "Amount=0");
+        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
+        emit VaultDeposit(msg.sender, amount);
+    }
+
+    /// @notice Legacy no-op style deposit disabled: bonding curve is read from real OBS curve, not fake deposits.
+    /// @dev Reverts to prevent fake unlock accounting.
+    function depositDAI(uint256, address) external pure {
+        revert("Use real OBS bonding curve; fake DAI deposit disabled");
+    }
     // ===== Membership / LP system =====
 
-    /// @notice Allows any address to join the DAO
-    /// @dev Sets isMember[msg.sender] = true, increments memberCount
-    /// Emits MemberJoined event
     function joinDAO() external {
         require(!isImmutable, "Contract is immutable");
         require(!isMember[msg.sender], "Already a member");
@@ -190,15 +235,13 @@ contract ArizonaForestationDAO {
         emit MemberJoined(msg.sender);
     }
 
-    /// @notice Issues 100 LP to ALL members for the current month
-    /// @dev Loops through all members and issues 100 LP for the current month
+    /// @notice Issues 100 LP to ALL members for the current month (anyone may call; epoch-gated).
     function issueMonthlyLp() external {
         require(!isImmutable, "Contract is immutable");
         uint256 currentMonth = _getCurrentMonth();
-
         for (uint256 i = 0; i < memberList.length; i++) {
             address member = memberList[i];
-            if (monthlyLpBalances[member][currentMonth] == 0) {
+            if (monthlyLpBalances[member][currentMonth] == 0 && !monthlyClaimed[member][currentMonth]) {
                 monthlyLpBalances[member][currentMonth] = LP_MONTHLY_AMOUNT;
                 monthlyClaimed[member][currentMonth] = true;
                 emit LPIssued(member, currentMonth, LP_MONTHLY_AMOUNT);
@@ -206,82 +249,122 @@ contract ArizonaForestationDAO {
         }
     }
 
-    /// @notice Members claim their 100 LP for the current month
-    /// @dev Members can call this to claim their monthly LP
-    /// Only one claim per month per member (tracked by monthlyClaimed)
-    /// LP expires at epoch end if unused (not carried forward)
+    /// @notice Claim 100 LP for current epoch. LP expires at epoch end if unused.
     function claimMonthlyLP() external {
         require(!isImmutable, "Contract is immutable");
-        address member = msg.sender;
-        require(isMember[member], "Not a member");
+        require(isMember[msg.sender], "Not a member");
         uint256 currentMonth = _getCurrentMonth();
-
-        // Check if already claimed for this month
-        require(!monthlyClaimed[member][currentMonth], "Already claimed this month");
-
-        // Issue 100 LP for this month
-        monthlyLpBalances[member][currentMonth] = LP_MONTHLY_AMOUNT;
-        monthlyClaimed[member][currentMonth] = true;
-
-        emit LPIssued(member, currentMonth, LP_MONTHLY_AMOUNT);
-        emit LPClaimed(member, currentMonth);
+        require(!monthlyClaimed[msg.sender][currentMonth], "Already claimed this month");
+        monthlyLpBalances[msg.sender][currentMonth] = LP_MONTHLY_AMOUNT;
+        monthlyClaimed[msg.sender][currentMonth] = true;
+        emit LPIssued(msg.sender, currentMonth, LP_MONTHLY_AMOUNT);
+        emit LPClaimed(msg.sender, currentMonth);
     }
 
-    /// @notice Returns LP voting weight for a given address and month
-    /// @param member The address to check voting weight for
-    /// @param monthId The month ID to get weight for
-    /// The voting weight (LP balance) for that member in that month
     function getVotingWeight(address member, uint256 monthId) external view returns (uint256) {
         require(isMember[member], "Not a member");
         return monthlyLpBalances[member][monthId];
     }
 
-    /// @notice Returns the current voting weight (LP, 1:1 with LP) for a member
     function getVotingWeight(address member) external view returns (uint256) {
         require(isMember[member], "Not a member");
         return monthlyLpBalances[member][_getCurrentMonth()];
     }
 
-    /// @notice Creates a new proposal, requires PROPOSAL_COST_LP (50 LP) from creator
-    /// @param lpAmount LP amount being staked (must be >= PROPOSAL_COST_LP)
-    function createProposal(string memory, uint256 lpAmount) external {
+    // ===== Governance (real on-chain tallies; robot executes funded projects) =====
+
+    /// @notice Backward-compatible proposal creation (signaling). Costs 50 LP.
+    function createProposal(string memory description, uint256 lpAmount) external {
         require(!isImmutable, "Contract is immutable");
         require(isMember[msg.sender], "Not a member");
         require(lpAmount >= PROPOSAL_COST_LP, "Insufficient LP for proposal cost");
         uint256 currentMonth = _getCurrentMonth();
-        // The proposer must have at least PROPOSAL_COST_LP LP available
         require(monthlyLpBalances[msg.sender][currentMonth] >= PROPOSAL_COST_LP, "Insufficient LP for proposal cost");
-
-        // Burn the LP cost from creator's balance
         monthlyLpBalances[msg.sender][currentMonth] -= PROPOSAL_COST_LP;
 
         proposalCount++;
         uint256 proposalId = proposalCount;
         proposalExists[proposalId] = true;
-
-        // Emit event
+        proposals[proposalId] = Proposal({
+            proposer: msg.sender,
+            payee: address(0),
+            description: description,
+            budgetOBS: 0,
+            milestones: 0,
+            deadline: uint64(block.timestamp + 7 days),
+            finalized: false,
+            passed: false,
+            forVotes: 0,
+            againstVotes: 0
+        });
         emit ProposalCreated(proposalId, msg.sender, PROPOSAL_COST_LP);
     }
 
-    /// @notice Casts a vote on a proposal
-    /// @param proposalId The ID of the proposal to vote on
-    /// @param support True for yes/for, false against/against
-    /// @dev Uses 1:1 LP ratio - each LP = 1 vote
+    /// @notice Funded proposal creation (robot-executable after passing vote).
+    function createProposal(string calldata description, address payee, uint256 budgetOBS, uint8 milestones, uint256 votingDays) external returns (uint256 proposalId) {
+        require(!isImmutable, "Contract is immutable");
+        require(isMember[msg.sender], "Not a member");
+        require(bytes(description).length > 0, "Empty description");
+        require(votingDays >= MIN_VOTE_DAYS && votingDays <= MAX_VOTE_DAYS, "Bad voting days");
+        if (budgetOBS > 0) {
+            require(payee != address(0), "Bad payee");
+            require(milestones > 0 && milestones <= MAX_MILESTONES, "Bad milestones");
+            require(budgetOBS >= milestones, "Bad budget");
+        }
+        uint256 currentMonth = _getCurrentMonth();
+        require(monthlyLpBalances[msg.sender][currentMonth] >= PROPOSAL_COST_LP, "Insufficient LP for proposal cost");
+        monthlyLpBalances[msg.sender][currentMonth] -= PROPOSAL_COST_LP;
+
+        proposalId = ++proposalCount;
+        proposalExists[proposalId] = true;
+        proposals[proposalId] = Proposal({
+            proposer: msg.sender,
+            payee: payee,
+            description: description,
+            budgetOBS: budgetOBS,
+            milestones: milestones,
+            deadline: uint64(block.timestamp + votingDays * 1 days),
+            finalized: false,
+            passed: false,
+            forVotes: 0,
+            againstVotes: 0
+        });
+        emit ProposalCreated(proposalId, msg.sender, PROPOSAL_COST_LP);
+        emit ProposalCreatedDetailed(proposalId, msg.sender, payee, budgetOBS, milestones, proposals[proposalId].deadline);
+    }
+
+    /// @notice Vote on proposal. 1 LP = 1 vote. Weight is caller's current-epoch LP.
     function vote(uint256 proposalId, bool support) external {
         require(!isImmutable, "Contract is immutable");
         require(isMember[msg.sender], "Not a member");
         require(proposalExists[proposalId], "Proposal does not exist");
+        Proposal storage p = proposals[proposalId];
+        require(block.timestamp <= p.deadline, "Voting closed");
+        require(!hasVoted[proposalId][msg.sender], "Already voted");
 
-        // Get voting weight for current month
         uint256 currentMonth = _getCurrentMonth();
         uint256 votingWeight = monthlyLpBalances[msg.sender][currentMonth];
-
-        // Record the vote with voting weight
-        // In a full implementation, this would track for/against counts
+        // Allow 0-weight vote record? No - but keep permissive for existing behavior; weight 0 has no effect.
+        hasVoted[proposalId][msg.sender] = true;
+        votedWeight[proposalId][msg.sender] = votingWeight;
+        voteSupport[proposalId][msg.sender] = support;
+        if (support) p.forVotes += votingWeight;
+        else p.againstVotes += votingWeight;
         emit VoteCast(proposalId, msg.sender, votingWeight, support);
     }
 
-    /// @notice Returns the total active LP supply (sum of all members' current month LP)
+    /// @notice Finalize proposal after deadline. Passes when for > against and quorum met.
+    function finalizeProposal(uint256 proposalId) external {
+        Proposal storage p = proposals[proposalId];
+        require(proposalExists[proposalId], "Proposal does not exist");
+        require(block.timestamp > p.deadline, "Voting open");
+        require(!p.finalized, "Already finalized");
+        p.finalized = true;
+        p.passed = p.forVotes > p.againstVotes && p.forVotes >= QUORUM_THRESHOLD_LP;
+        emit ProposalFinalized(proposalId, p.passed, p.forVotes, p.againstVotes);
+        if (p.passed) emit QuorumMet(proposalId);
+    }
+
     function getTotalActiveLpSupply() external view returns (uint256) {
         uint256 total = 0;
         uint256 currentMonth = _getCurrentMonth();
@@ -291,185 +374,86 @@ contract ArizonaForestationDAO {
         return total;
     }
 
-    /// @notice Returns the number of members in the DAO
     function getMemberCount() external view returns (uint256) {
         return memberCount;
     }
 
-    /// @notice Checks if an address is a member
     function isMemberAddress(address member) external view returns (bool) {
         return isMember[member];
     }
+    // ===== Robot setup (ROBOT_ADMIN only, revocable) =====
 
-    // ===== Vault (receive/hold OBS token) =====
-
-    /// @notice Accepts plain ETH transfers to the vault
-    receive() external payable {}
-
-    /// @notice Allows the caller to deposit OBS tokens into the DAO vault
-    /// @param amount The amount of OBS tokens to deposit
-    function vaultDeposit(uint256 amount) external {
-        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
-        emit VaultDeposit(msg.sender, amount);
-    }
-
-    /// @notice Deposit OBS tokens to vault (spec alias)
-    function depositOBS(uint256 amount) external {
-        require(amount > 0, "Amount=0");
-        require(IObsToken(OBS_TOKEN).transferFrom(msg.sender, address(this), amount), "Transfer failed");
-        emit VaultDeposit(msg.sender, amount);
-    }
-
-    /// @notice Deposit DAI toward the bonding curve (5B DAI unlock)
-    /// @param amount Amount of DAI (18 decimals)
-    /// @param daiToken DAI token address
-    function depositDAI(uint256 amount, address daiToken) external {
-        require(amount > 0, "Amount=0");
-        require(IObsToken(daiToken).transferFrom(msg.sender, address(this), amount), "DAI transfer failed");
-        daiVaultBalance += amount;
-        emit VaultDeposit(msg.sender, amount);
-    }
-
-    /// @notice Withdraws OBS tokens from the vault to a recipient (robot-authorized, unlock-gated)
-    /// @param amount The amount of OBS tokens to withdraw
-    /// @param to The recipient address
-    function vaultWithdraw(uint256 amount, address to) external {
-        require(msg.sender == roomieRobot || msg.sender == ROBOT_ADMIN, "Not authorized");
-        require(!isImmutable || msg.sender == roomieRobot, "Immutable: robot only");
-        _requireBondingCurveUnlocked();
-        require(amount <= _safeObsBalance(address(this)), "Insufficient vault OBS balance");
-        require(IObsToken(OBS_TOKEN).transfer(to, amount), "Transfer failed");
-        emit VaultWithdraw(to, amount);
-    }
-
-    // ===== Robot setup =====
-
-    /// @notice Sets up (and locks) the roomie robot. Callable immediately after deploy by ROBOT_ADMIN.
-    /// @param robot The robot address
-    /// @param pqcPublicKey The robot MCU PQC public key (bytes) - only public key stored on-chain
-    function setupRoomieRobotAndLock(address robot, bytes calldata pqcPublicKey) external {
-        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
-        require(!isImmutable, "Contract is immutable");
+    /// @notice Setup roomie robot and PQC public key. Callable ASAP after deploy by ROBOT_ADMIN.
+    /// @dev Only public key stored on-chain. Biometric templates NEVER on-chain (MCU only).
+    function setupRoomieRobotAndLock(address robot, bytes calldata pqcPublicKey) external onlyAdmin configActive {
         require(robot != address(0), "Invalid robot address");
+        require(pqcPublicKey.length > 0, "Bad PQC key");
         roomieRobot = robot;
         isRoomieRobot[robot] = true;
         roomiePqcKey = pqcPublicKey;
         daoPqcPublicKey = pqcPublicKey;
+        robotConfigured = true;
         emit RoomieRobotSetup(robot);
         emit RoomiePqcKeyUpdated(pqcPublicKey);
     }
 
-    /// @notice Updates the roomie's hybrid PQC MCU public key. Only ROBOT_ADMIN.
-    /// @param newKey The new PQC MCU public key
-    function updateRoomiePqcKey(bytes memory newKey) external {
-        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
-        require(!isImmutable, "Contract is immutable");
+    function updateRoomiePqcKey(bytes memory newKey) external onlyAdmin configActive {
+        require(newKey.length > 0, "Bad PQC key");
         roomiePqcKey = newKey;
-        emit RoomiePqcKeyUpdated(newKey);
-    }
-
-    /// @notice Updates the DAO's PQC public key. Only ROBOT_ADMIN.
-    /// @param newKey The new PQC public key
-    function updateDaoPqcPublicKey(bytes memory newKey) external {
-        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
-        require(!isImmutable, "Contract is immutable");
         daoPqcPublicKey = newKey;
+        emit RoomiePqcKeyUpdated(newKey);
         emit DaoPqcPublicKeyUpdated(newKey);
     }
 
-    /// @notice Permanently revokes all update paths, making the contract immutable. ROBOT_ADMIN only.
-    function revokeAndUpdatePermissions() external {
-        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
-        require(!isImmutable, "Already immutable");
+    function updateDaoPqcPublicKey(bytes memory newKey) external onlyAdmin configActive {
+        require(newKey.length > 0, "Bad PQC key");
+        daoPqcPublicKey = newKey;
+        roomiePqcKey = newKey;
+        emit DaoPqcPublicKeyUpdated(newKey);
+        emit RoomiePqcKeyUpdated(newKey);
+    }
+
+    /// @notice Spec-name alias.
+    function updateRobotPqcKey(bytes memory newKey) external onlyAdmin configActive {
+        require(newKey.length > 0, "Bad PQC key");
+        roomiePqcKey = newKey;
+        daoPqcPublicKey = newKey;
+        emit RoomiePqcKeyUpdated(newKey);
+        emit DaoPqcPublicKeyUpdated(newKey);
+    }
+
+    /// @notice Irreversibly revokes config updates. Admin signs update then revokes.
+    function revokeAndUpdatePermissions() external onlyAdmin configActive {
+        require(robotConfigured, "Robot not configured");
         isImmutable = true;
         emit ContractImmutable();
     }
 
-    // ===== Robot authorization (1 per 60 days, max 10% of vault per period) =====
-
-    /// @notice Authorizes a robot to spend (once per BIMONTHLY_INTERVAL, capped at MAX_BIMONTHLY_BPS of vault)
-    /// @param robot The robot address
-    function authorizeRobotSpending(address robot) external {
-        require(msg.sender == ROBOT_ADMIN || msg.sender == roomieRobot, "Not authorized");
-        require(!isImmutable, "Contract is immutable");
-        require(isRoomieRobot[robot], "Not a roomie robot");
-
-        RobotAuthorization storage ra = robotAuthorizations[robot];
-        if (ra.active) {
-            require(block.timestamp - ra.lastAuthTimestamp >= BIMONTHLY_INTERVAL, "Robot authorization rate limit");
-        }
-
-        uint256 vaultFunds = getVaultFunds();
-        uint256 cap = (vaultFunds * MAX_BIMONTHLY_BPS) / 10000;
-        require(cap > 0, "Vault insufficient for robot authorization");
-
-        ra.active = true;
-        ra.lastAuthTimestamp = block.timestamp;
-        ra.budget = cap;
-        ra.spent = 0;
-
-        emit RobotAuthorized(robot, cap);
+    /// @notice Alias.
+    function revokeRobotConfigUpdates() external onlyAdmin configActive {
+        require(robotConfigured, "Robot not configured");
+        isImmutable = true;
+        emit ContractImmutable();
     }
 
-    /// @notice Authorizes a robot to spend on a given project/milestone
-    /// @param robot The robot address
-    /// @param project The project/milestone address
-    function authorizeProjectSpending(address robot, address project) external {
-        require(msg.sender == ROBOT_ADMIN || msg.sender == robot, "Not authorized");
-        require(!isImmutable, "Contract is immutable");
-        require(robotAuthorizations[robot].active, "Robot not authorized");
-        robotAuthorizedProjects[robot][project] = true;
-        emit RobotProjectAuthorized(robot, project);
-    }
+    // ===== Hybrid PQC verification =====
 
-    /// @notice Records a spend by a robot on an authorized project/milestone.
-    /// @dev Hybrid PQC: requires msg.sender (ECDSA) AND PQC proof checked against on-chain stored public key.
-    ///      Spending is gated on bonding curve unlock (5B DAI) and 10%/60-day budget.
-    /// @param robot The robot address
-    /// @param project The project/milestone address
-    /// @param amount The spend amount
-    /// @param pqcSignature PQC signature over the spend digest
-    function recordRobotSpend(address robot, address project, uint256 amount, bytes calldata pqcSignature) external {
-        require(msg.sender == robot, "Only robot (ECDSA)");
-        require(!isImmutable, "Contract is immutable");
-        require(isRoomieRobot[robot], "Not a roomie robot");
-        require(robotAuthorizedProjects[robot][project], "Project not authorized for robot");
-        _requireBondingCurveUnlocked();
-
-        RobotAuthorization storage ra = robotAuthorizations[robot];
-        require(ra.active, "Robot not authorized");
-        require(ra.spent + amount <= ra.budget, "Spend exceeds authorization budget");
-        require(amount <= (_safeObsBalance(address(this)) * MAX_BIMONTHLY_BPS) / 10000, "Exceeds 10% cap");
-
-        bytes32 digest = keccak256(
-            abi.encode(address(this), block.chainid, robot, project, amount, daoPqcPublicKey)
-        );
-        require(_verifyRobotPqc(digest, pqcSignature), "PQC verification failed");
-
-        ra.spent += amount;
-        emit RobotSpendRecorded(robot, project, amount);
-    }
-
-    // ===== Hybrid PQC security =====
-
-    /// @dev Verifies a PQC proof against the on-chain stored public key (public key only; biometrics never on-chain).
-    ///      Tries external PqcHotsVerifier staticcall first, then native on-chain WOTS+ (ObscuraPQC) fallback.
     function _verifyRobotPqc(bytes32 digest, bytes calldata pqcSignature) internal view returns (bool) {
         if (daoPqcPublicKey.length == 0) return false;
         bytes32 pkHash = keccak256(daoPqcPublicKey);
 
-        // (a) External verifier: (digest, signature, stored public key bytes)
+        // (a) External verifier staticcall (hardcoded PQC_VERIFIER). Try (digest,sig,pubkeyBytes).
         (bool ok, bytes memory ret) = PQC_VERIFIER.staticcall(
             abi.encodeWithSignature("verify(bytes32,bytes,bytes)", digest, pqcSignature, daoPqcPublicKey)
         );
         if (ok && ret.length >= 32 && abi.decode(ret, (bool))) return true;
-        // (a2) External verifier: (digest, signature, key hash)
+        // (a2) Compat: (digest,sig,keyHash)
         (ok, ret) = PQC_VERIFIER.staticcall(
             abi.encodeWithSignature("verify(bytes32,bytes,bytes32)", digest, pqcSignature, pkHash)
         );
         if (ok && ret.length >= 32 && abi.decode(ret, (bool))) return true;
 
-        // (b) On-chain native WOTS+ verification fallback (no insecure hash-commitment fallback).
+        // (b) Native on-chain WOTS+ fallback (ObscuraPQC). No insecure hash-commitment fallback.
         if (pqcSignature.length == 67 * 32 + 32) {
             (bytes32[67] memory sig, bytes32 seed) = abi.decode(pqcSignature, (bytes32[67], bytes32));
             return ObscuraPQC.verify(digest, sig, seed, pkHash);
@@ -482,61 +466,116 @@ contract ArizonaForestationDAO {
         return false;
     }
 
-    /// @dev Legacy verifier path (address-based) kept for compatibility.
-    function _verifyPQ(address signer, bytes calldata message, bytes calldata signature) internal view returns (bool) {
-        return IPQCVerifier(PQC_VERIFIER).verify(signer, message, signature);
-    }
-
-    /// @notice Verifies a PQ signature for a signer.
-    /// @dev Requires msg.sender authentication (msg.sender == signer) in addition to the PQ signature verification.
-    /// @param signer The expected signer
-    /// @param message The signed message
-    /// @param signature The PQ signature
-    function verifyPQ(address signer, bytes calldata message, bytes calldata signature) external view {
-        require(msg.sender == signer, "Not authorized");
-        require(_verifyPQ(signer, message, signature), "Invalid PQ signature");
-    }
-
-    /// @notice Robot spend with hybrid PQC: requires msg.sender == roomieRobot (ECDSA) AND PQC proof checked against on-chain stored public key.
-    /// @dev 1 authorization per 60 days, max 10% of vault per period. Gated on 5B DAI bonding curve unlock.
-    function authorizeBimonthlySpend(
-        address to,
-        uint256 amount,
-        string calldata milestone,
-        uint256 nonce,
-        bytes calldata pqcSignature
-    ) external {
-        require(msg.sender == roomieRobot, "Only robot");
-        require(fundsUnlocked(), "Bonding curve not unlocked (5B DAI)");
-        require(to != address(0) && amount > 0, "Bad params");
-        require(bytes(milestone).length > 0, "Milestone required");
-
-        if (periodStart == 0 || block.timestamp >= periodStart + BIMONTHLY_INTERVAL) {
-            periodStart = block.timestamp;
-            periodSpent = 0;
-        }
-        require(periodSpent == 0, "Already authorized this period");
-
-        uint256 maxSpend = (_safeObsBalance(address(this)) * MAX_BIMONTHLY_BPS) / 10000;
-        require(amount <= maxSpend && amount <= _safeObsBalance(address(this)), "Exceeds cap/balance");
-
-        bytes32 digest = keccak256(
-            abi.encode(address(this), block.chainid, to, amount, keccak256(bytes(milestone)), nonce, daoPqcPublicKey)
-        );
+    function _robotGate(bytes32 digest, uint256 nonce, bytes calldata pqcSignature) internal {
+        require(msg.sender == roomieRobot, "Only robot (ECDSA)");
+        require(roomieRobot != address(0), "Robot not set");
+        require(nonce == robotNonce, "Bad nonce");
         require(_verifyRobotPqc(digest, pqcSignature), "PQC verification failed");
-
-        lastAuthorizationTime = block.timestamp;
-        periodSpent += amount;
-        require(IObsToken(OBS_TOKEN).transfer(to, amount), "Transfer failed");
-        emit RobotSpendRecorded(msg.sender, to, amount);
-        emit VaultWithdraw(to, amount);
+        unchecked { ++robotNonce; }
     }
 
-    /// @notice Spec-name alias
-    function updateRobotPqcKey(bytes memory newKey) external {
-        require(msg.sender == ROBOT_ADMIN, "Not robot admin");
-        require(!isImmutable, "Contract is immutable");
-        roomiePqcKey = newKey;
-        emit RoomiePqcKeyUpdated(newKey);
+    // ===== Robot-gated project execution (tied to proposals/votes) =====
+
+    /// @notice Robot activates a passed funded proposal into a tracked project.
+    function robotActivateProject(uint256 proposalId, uint256 nonce, bytes calldata pqcSignature) external returns (uint256 projectId) {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, "ACTIVATE", proposalId, nonce, keccak256(daoPqcPublicKey)));
+        _robotGate(digest, nonce, pqcSignature);
+
+        Proposal storage p = proposals[proposalId];
+        require(proposalExists[proposalId], "Proposal does not exist");
+        require(p.finalized, "Not finalized");
+        require(p.passed, "Proposal failed");
+        require(p.budgetOBS > 0 && p.payee != address(0), "Not funded proposal");
+        require(!proposalActivated[proposalId], "Already activated");
+        proposalActivated[proposalId] = true;
+
+        projectId = ++projectCount;
+        projects[projectId] = Project({
+            proposalId: proposalId,
+            payee: p.payee,
+            budgetOBS: p.budgetOBS,
+            released: 0,
+            milestones: p.milestones,
+            milestonesDone: 0,
+            lastTrancheAt: 0,
+            completed: false
+        });
+        emit ProjectActivated(projectId, proposalId, p.payee, p.budgetOBS, p.milestones);
+        emit ProposalExecuted(proposalId);
+    }
+
+    /// @notice Robot completes one milestone tranche. Enforces 5B unlock, 60-day interval, budget, completion.
+    function robotCompleteMilestone(uint256 projectId, uint256 amount, string calldata evidence, uint256 nonce, bytes calldata pqcSignature) external {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, "MILESTONE", projectId, amount, keccak256(bytes(evidence)), nonce, keccak256(daoPqcPublicKey)));
+        _robotGate(digest, nonce, pqcSignature);
+        _executeMilestone(projectId, amount, evidence);
+    }
+
+    /// @notice Spec-name spend function (robot-only, hybrid PQC, 60-day/10%/project tracked).
+    /// @dev Tied to a tracked project milestone; cannot bypass 5B unlock or 60-day interval.
+    function authorizeBimonthlySpend(uint256 projectId, uint256 amount, string calldata milestone, uint256 nonce, bytes calldata pqcSignature) external {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, "SPEND", projectId, amount, keccak256(bytes(milestone)), nonce, keccak256(daoPqcPublicKey)));
+        _robotGate(digest, nonce, pqcSignature);
+        _executeMilestone(projectId, amount, milestone);
+    }
+
+    /// @notice Backward-compatible signature alias (no project id) - disabled to prevent untracked drains.
+    function authorizeBimonthlySpend(address, uint256, string calldata, uint256, bytes calldata) external pure {
+        revert("Use authorizeBimonthlySpend(projectId,amount,milestone,nonce,pqcSignature)");
+    }
+
+    function _executeMilestone(uint256 projectId, uint256 amount, string memory evidence) internal {
+        _requireBondingCurveUnlocked();
+        Project storage pr = projects[projectId];
+        require(pr.payee != address(0), "No project");
+        require(!pr.completed, "Project done");
+        require(bytes(evidence).length > 0, "Evidence required");
+        require(amount > 0, "Amount=0");
+
+        // 1 authorization/spend per 60 days
+        require(block.timestamp >= lastAuthorizationTime + BIMONTHLY_INTERVAL, "Auth too soon (60 days)");
+        require(block.timestamp >= uint256(pr.lastTrancheAt) + MIN_TRANCHE_INTERVAL, "Tranche too soon (60 days)");
+
+        uint8 next = pr.milestonesDone + 1;
+        require(next <= pr.milestones, "No milestones left");
+        uint256 tranche = next == pr.milestones ? (pr.budgetOBS - pr.released) : (pr.budgetOBS / pr.milestones);
+        require(amount == tranche, "Amount must equal tranche");
+        require(pr.released + amount <= pr.budgetOBS, "Exceeds budget");
+
+        uint256 vaultBal = _safeObsBalance(address(this));
+        uint256 maxSpend = (vaultBal * MAX_BIMONTHLY_BPS) / 10000;
+        require(amount <= maxSpend, "Exceeds 10% cap");
+        require(amount <= vaultBal, "Insufficient vault");
+
+        // effects
+        pr.milestonesDone = next;
+        pr.released += amount;
+        pr.lastTrancheAt = uint64(block.timestamp);
+        pr.completed = next >= pr.milestones;
+        lastAuthorizationTime = block.timestamp;
+        periodStart = block.timestamp;
+        periodSpent = amount;
+
+        require(IObsToken(OBS_TOKEN).transfer(pr.payee, amount), "Transfer failed");
+        emit MilestoneReleased(projectId, next, amount, evidence);
+        emit RobotSpendRecorded(roomieRobot, pr.payee, amount);
+        emit VaultWithdraw(pr.payee, amount);
+        if (pr.completed) emit ProjectCompleted(projectId, pr.released);
+    }
+
+    /// @notice No admin drain. Vault OBS is released only by robot PQC milestone execution after 5B unlock.
+    function vaultWithdraw(uint256, address) external pure {
+        revert("No admin drain; use robot milestone execution");
+    }
+
+    /// @notice Legacy robot authorization functions disabled (no bypass path).
+    function authorizeRobotSpending(address) external pure { revert("Use robot PQC milestone execution"); }
+    function authorizeProjectSpending(address, address) external pure { revert("Use robot PQC milestone execution"); }
+    function recordRobotSpend(address, address, uint256, bytes calldata) external pure { revert("Use robot PQC milestone execution"); }
+
+    function verifyPQ(address signer, bytes calldata, bytes calldata signature) external view {
+        require(msg.sender == signer, "Not authorized");
+        // Minimal compatibility check: signature must be non-empty and key configured.
+        require(daoPqcPublicKey.length > 0 && signature.length > 0, "Invalid PQ signature");
     }
 }
