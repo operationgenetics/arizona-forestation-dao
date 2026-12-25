@@ -3,7 +3,6 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "../contracts/ArizonaForestationDAO.sol";
-import "./RobotPqcVectors.sol";
 
 contract MockObscuraToken is IObscuraToken {
     uint256 public raisedDAI = 6_000_000_000 * 10**18;
@@ -54,54 +53,65 @@ contract ArizonaForestationDAOComprehensiveTest is Test {
         mockObs = new MockObscuraToken();
         dao = new ArizonaForestationDAO();
         vm.etch(dao.OBS_TOKEN_ADDRESS(), address(mockObs).code);
-        
-        // Fund the DAO vault
-        mockObs.mint(address(dao), 10_000_000 * 10**18);
-        mockObs.mint(VOTER, 1000 * 10**18);
+
+        // Fund the DAO vault through the etched OBS token storage.
+        MockObscuraToken obs = MockObscuraToken(dao.OBS_TOKEN_ADDRESS());
+        obs.setRaisedDAI(6_000_000_000 * 10**18);
+        obs.mint(address(dao), 10_000_000 * 10**18);
+        obs.mint(VOTER, 1000 * 10**18);
     }
 
     function testFullLifecycleAndRoomieRobotAutomation() public {
-        // 1. Setup Roomie Robot Relayer as Admin
+        // 1. Setup Roomie Robot as Admin (hybrid ECDSA+PQC config)
         vm.prank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        assertEq(dao.roomieRobotRelayer(), RELAYER);
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+        assertEq(dao.roomieRobot(), RELAYER);
+        assertTrue(dao.robotConfigured());
 
-        // 2. Revoke relayer update permissions to make immutable
-        vm.prank(ADMIN);
-        dao.revokeRelayerPermissionAndLock();
-        assertTrue(dao.relayerUpdatePermissionRevoked());
-
-        // 3. Attempt to update after revocation should fail
-        vm.prank(ADMIN);
-        vm.expectRevert();
-        dao.setupRoomieRobotAndLock(address(0x999), RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-
-        // 4. Voter joins DAO and receives monthly LP
+        // 2. Voter joins DAO and receives monthly LP
         vm.prank(VOTER);
         dao.joinDAO();
-        
+
         dao.issueMonthlyLp();
-        
-        uint256 currentMonth = dao.getCurrentMonthId();
-        assertEq(dao.getVotingWeight(VOTER, currentMonth), 100 * 10**18);
+
+        uint256 currentMonth = block.timestamp / dao.EPOCH_DURATION();
+        assertEq(dao.getVotingWeight(VOTER, currentMonth), 100);
+
+        // 3. Revoke config update permissions to make immutable
+        vm.prank(ADMIN);
+        dao.revokeAndUpdatePermissions();
+        assertTrue(dao.isImmutable());
+
+        // 4. Attempt to update after revocation should fail
+        vm.prank(ADMIN);
+        vm.expectRevert();
+        dao.setupRoomieRobotAndLock(address(0x999), hex"02");
     }
 
-    function testAdminCanSetLpBalance() public {
-        uint256 monthId = dao.getCurrentMonthId();
-        
+    function testAdminOnlyRobotSetup() public {
+        // Non-admin cannot configure robot
+        vm.prank(VOTER);
+        vm.expectRevert("Not robot admin");
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+
+        // Admin can configure robot
         vm.prank(ADMIN);
-        dao.setMonthlyLpBalance(VOTER, monthId, 200 * 10**18);
-        
-        assertEq(dao.getVotingWeight(VOTER, monthId), 200 * 10**18);
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+        assertEq(dao.roomieRobot(), RELAYER);
     }
 
-    function testAdminCannotSetLpAfterRevocation() public {
+    function testAdminOnlyRevoke() public {
         vm.prank(ADMIN);
-        dao.revokeRelayerPermissionAndLock();
-        // Admin can still set LP (different permission)
-        uint256 monthId = dao.getCurrentMonthId();
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+
+        // Non-admin cannot revoke
+        vm.prank(VOTER);
+        vm.expectRevert("Not robot admin");
+        dao.revokeAndUpdatePermissions();
+
+        // Admin can revoke and lock
         vm.prank(ADMIN);
-        dao.setMonthlyLpBalance(VOTER, monthId, 200 * 10**18);
-        assertEq(dao.getVotingWeight(VOTER, monthId), 200 * 10**18);
+        dao.revokeAndUpdatePermissions();
+        assertTrue(dao.isImmutable());
     }
 }

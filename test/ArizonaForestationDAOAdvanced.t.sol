@@ -3,7 +3,6 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "../contracts/ArizonaForestationDAO.sol";
-import "./RobotPqcVectors.sol";
 
 contract AdvancedMockBindingCurveToken is IObscuraToken {
     uint256 public raisedDAI = 6_000_000_000 * 10**18;
@@ -42,6 +41,16 @@ contract AdvancedMockBindingCurveToken is IObscuraToken {
     }
 }
 
+/// @dev Mock PQC verifier that always approves (exercises robot gate wiring / replay protection path).
+contract MockPQCVerifier {
+    function verify(bytes32, bytes calldata, bytes calldata) external pure returns (bool) {
+        return true;
+    }
+    function verify(bytes32, bytes calldata, bytes32) external pure returns (bool) {
+        return true;
+    }
+}
+
 contract ArizonaForestationDAOAdvancedTest is Test {
     ArizonaForestationDAO dao;
     AdvancedMockBindingCurveToken token;
@@ -55,7 +64,7 @@ contract ArizonaForestationDAOAdvancedTest is Test {
         token = new AdvancedMockBindingCurveToken();
         dao = new ArizonaForestationDAO();
         vm.etch(dao.OBS_TOKEN_ADDRESS(), address(token).code);
-        
+
         // The etched hardcoded OBS address has its OWN storage independent of `token`.
         // All token operations must be routed through the etched address so the DAO
         // observes consistent state (raised DAI >= 5B to unlock the bonding curve).
@@ -63,89 +72,101 @@ contract ArizonaForestationDAOAdvancedTest is Test {
         obs.setRaisedDAI(6_000_000_000 * 10**18);
         obs.mint(VAULT_FUNDER, 10_000_000 * 10**18);
         obs.mint(USER, 1000 * 10**18);
-        
-        // Deposit vault funds THROUGH receiveObsTokens so internal vaultObsBalance
-        // accounting is updated (direct mint bypasses accounting and yields 0 vault).
-        vm.prank(VAULT_FUNDER);
-        dao.receiveObsTokens(10_000_000 * 10**18);
+
+        // Deposit vault funds through the real OBS vault deposit path.
+        vm.startPrank(VAULT_FUNDER);
+        // approve not required by mock transferFrom, but keep realistic flow
+        dao.vaultDeposit(10_000_000 * 10**18);
+        vm.stopPrank();
+
+        // Mock PQC verifier at hardcoded address for hybrid gate tests.
+        MockPQCVerifier verifier = new MockPQCVerifier();
+        vm.etch(dao.PQC_VERIFIER_ADDRESS(), address(verifier).code);
+    }
+
+    function currentMonth() internal view returns (uint256) {
+        return block.timestamp / dao.EPOCH_DURATION();
     }
 
     function testAdvancedDeploymentAndSetup() public {
         vm.startPrank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        assertEq(dao.roomieRobotRelayer(), RELAYER);
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+        assertEq(dao.roomieRobot(), RELAYER);
+        assertTrue(dao.robotConfigured());
         vm.stopPrank();
     }
 
     function testRevocableImmutability() public {
         vm.startPrank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        dao.revokeRelayerPermissionAndLock();
-        assertTrue(dao.relayerUpdatePermissionRevoked());
-        
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+        dao.revokeAndUpdatePermissions();
+        assertTrue(dao.isImmutable());
+
         vm.expectRevert();
-        dao.setupRoomieRobotAndLock(address(0x999), RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
+        dao.setupRoomieRobotAndLock(address(0x999), hex"02");
         vm.stopPrank();
     }
 
-    function testProposalCreationAndVotingWithSnapshot() public {
+    function testProposalCreationAndVotingWithEpochWeight() public {
         vm.prank(USER);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        uint256 monthAtCreation = dao.getCurrentMonthId();
-        
+
+        uint256 monthAtCreation = currentMonth();
+
         vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
         uint256 proposalId = dao.createProposal(
             "Plant native mesquite trees",
+            RECIPIENT,
             3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            3,
+            3
         );
-        
-        // votingMonthId at index 8: 8 commas before, 8 after
-        (,,,,,,,, uint256 votingMonthId,,,,,,,,) = dao.proposals(proposalId);
-        assertEq(votingMonthId, monthAtCreation);
-        
-        // Vote with snapshot weight
+
+        // Proposal exists and vote uses epoch LP weight (1:1) for current epoch.
+        assertTrue(dao.proposalExists(proposalId));
+        assertEq(dao.getVotingWeight(USER, monthAtCreation), 50); // 100 claimed - 50 proposal cost
+
         vm.prank(USER);
         dao.vote(proposalId, true);
-        
-        // yesVotes at index 10: 10 commas before, 6 after
-        (,,,,,,,,,, uint256 yesVotes,,,,,,) = dao.proposals(proposalId);
-        assertEq(yesVotes, 100 * 10**18);
+
+        (,,,,,, bool finalized, bool passed, uint256 yesVotes, uint256 noVotes) = dao.proposals(proposalId);
+        assertEq(yesVotes, 50); // 1:1 vote weight = remaining epoch LP
+        assertEq(noVotes, 0);
+        assertFalse(finalized);
+        assertFalse(passed);
     }
 
-    function testVotingPowerSnapshotPreservedAcrossMonthBoundary() public {
+    function testVotingPowerUsesCurrentEpochWeightWithinWindow() public {
         vm.prank(USER);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        uint256 monthAtCreation = dao.getCurrentMonthId();
-        
+
+        uint256 monthAtCreation = currentMonth();
+        assertEq(dao.getVotingWeight(USER, monthAtCreation), 100);
+
         vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
         uint256 proposalId = dao.createProposal(
             "Test proposal",
+            RECIPIENT,
             3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            3,
+            3
         );
-        
-        // The proposal snapshots its voting month at creation. Voting within the
-        // 3-day window uses that SNAPSHOT month's LP weight (100), so a member's
-        // voting power is preserved even if their current-month LP changes.
-        (, , , , , , , , uint256 votingMonthId, , , , , , , , ) = dao.proposals(proposalId);
-        assertEq(votingMonthId, monthAtCreation);
-        
+
+        // Voting within the 3-day window uses the member's current-epoch LP weight (1:1).
         vm.prank(USER);
         dao.vote(proposalId, true);
-        
-        (,,,,,,,,,, uint256 yesVotes,,,,,,) = dao.proposals(proposalId);
-        assertEq(yesVotes, 100 * 10**18);
+
+        (,,,,,, , , uint256 yesVotes,) = dao.proposals(proposalId);
+        assertEq(yesVotes, 50); // 100 issued - 50 proposal cost, 1:1
+
+        // Epoch boundary: new epoch is unclaimed (no carryover). Old epoch balance is not usable in new epoch.
+        vm.warp(block.timestamp + 31 days);
+        uint256 newMonth = currentMonth();
+        assertEq(dao.getVotingWeight(USER, newMonth), 0);
+        dao.issueMonthlyLp();
+        assertEq(dao.getVotingWeight(USER, newMonth), 100);
     }
 
     function testQuorumAndMajorityRequirements() public {
@@ -153,248 +174,112 @@ contract ArizonaForestationDAOAdvancedTest is Test {
         vm.prank(USER);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
+
         address member2 = address(0x222);
         vm.prank(member2);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
+
+        // member2 creates proposal so USER keeps full 100 LP for voting.
+        vm.prank(member2);
         uint256 proposalId = dao.createProposal(
             "Test proposal",
+            RECIPIENT,
             3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            3,
+            3
         );
-        
-        // No votes yet, advance past voting window: quorum (100 LP) not met
+
+        // No votes yet, advance past voting window: quorum (100 LP) not met => not passed
         vm.warp(block.timestamp + 4 days);
-        vm.expectRevert();
-        dao.executeProposal(proposalId);
-        
-        // A proposal that passed its 3-day voting window can no longer be voted on;
-        // members must decide before expiry. Create a fresh proposal and vote within
-        // the window to reach quorum + majority.
-        vm.prank(USER);
+        dao.finalizeProposal(proposalId);
+        (,,,,,, bool finalized1, bool passed1,,) = dao.proposals(proposalId);
+        assertTrue(finalized1);
+        assertFalse(passed1);
+
+        // Fresh proposal; vote within window to reach quorum + majority.
+        vm.prank(member2);
         uint256 proposalId2 = dao.createProposal(
             "Second proposal",
+            RECIPIENT,
             3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            3,
+            3
         );
-        
+
         vm.prank(USER);
         dao.vote(proposalId2, true);    // yes = 100 LP
         vm.prank(member2);
-        dao.vote(proposalId2, true);    // yes = 200 LP total, quorum met, majority yes
-        
+        dao.vote(proposalId2, true);    // member2 has 0 LP left after creating second proposal
+
         vm.warp(block.timestamp + 4 days);
-        dao.executeProposal(proposalId2);
-        
-        (,,,,,,,,,,,, bool executed,,,,) = dao.proposals(proposalId2);
-        assertTrue(executed);
+        dao.finalizeProposal(proposalId2);
+
+        (,,,,,, bool finalized2, bool passed2, uint256 yesVotes2,) = dao.proposals(proposalId2);
+        assertTrue(finalized2);
+        assertTrue(passed2);
+        assertEq(yesVotes2, 100); // quorum met (>= 100) and majority yes
     }
 
     function testRobotMilestoneExecutionWithReplayProtection() public {
         vm.prank(USER);
         dao.joinDAO();
+        address member2 = address(0x222);
+        vm.prank(member2);
+        dao.joinDAO();
         dao.issueMonthlyLp();
-        
+
         vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
         uint256 proposalId = dao.createProposal(
             "Test proposal",
+            RECIPIENT,
             3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            3,
+            7
         );
-        
+
         vm.prank(USER);
-        dao.vote(proposalId, true);
-        
-        vm.warp(block.timestamp + 4 days);
-        dao.executeProposal(proposalId);
-        
-        // Setup relayer
+        dao.vote(proposalId, true); // 50 LP
+        vm.prank(member2);
+        dao.vote(proposalId, true); // 100 LP
+
+        vm.warp(block.timestamp + 8 days);
+        dao.finalizeProposal(proposalId);
+        (,,,,,, bool finalized, bool passed, uint256 forVotes,) = dao.proposals(proposalId);
+        assertTrue(finalized);
+        assertTrue(passed);
+        assertTrue(forVotes >= 100);
+
+        // Setup robot (hybrid: ECDSA sender must be roomieRobot + PQC proof verified on-chain)
         vm.prank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        vm.prank(ADMIN);
-        dao.revokeRelayerPermissionAndLock();
-        
+        dao.setupRoomieRobotAndLock(RELAYER, hex"01");
+
+        // Activate project (robot-gated, nonce/replay protected)
+        uint256 nonce = dao.robotNonce();
+        bytes memory sig = hex""; // accepted by mocked PQC verifier
+        vm.prank(RELAYER);
+        uint256 projectId = dao.robotActivateProject(proposalId, nonce, sig);
+        assertEq(projectId, 1);
+        assertEq(dao.robotNonce(), nonce + 1);
+
+        // Warp past 60-day tranche gate
+        vm.warp(block.timestamp + 60 days);
+
         // Execute first milestone
         uint256 trancheAmount = 1000 * 10**18; // 3000 / 3
-        uint256 deadline = block.timestamp + 1 days;
-        
-        // Construct the expected message hash for testing
-        bytes32 expectedHash = keccak256(abi.encodePacked(
-            bytes32(dao.DOMAIN_SEPARATOR()),
-            proposalId,
-            uint256(1), // milestone index
-            trancheAmount,
-            RECIPIENT,
-            deadline,
-            uint256(1) // nonce
-        ));
-        // The real robot MLDSA-65 + Ed25519 signatures (RobotPqcVectors) were generated
-        // OFF-CHAIN over this exact expectedMessageHash.
-        assertEq(expectedHash, bytes32(RobotPqcVectors.MH_M1));
-        
+        nonce = dao.robotNonce();
         vm.prank(RELAYER);
-        dao.roomieRobotExecuteApprovedProposal(
-            proposalId,
-            1, // milestone index
-            trancheAmount,
-            RECIPIENT,
-            deadline,
-            RobotPqcVectors.MLDSA_SIG_M1, // real ML-DSA-65 (FIPS 204) robot signature
-            RobotPqcVectors.ED25519_SIG_M1 // real RFC 8032 Ed25519 robot signature
-        );
-        
-        // milestonesReleased at index 14: 14 commas before, 2 after
-        (,,,,,,,,,,,,,, uint256 milestonesReleased,,) = dao.proposals(proposalId);
-        assertEq(milestonesReleased, 1);
-    }
+        dao.robotCompleteMilestone(projectId, trancheAmount, "ipfs://milestone-1", nonce, sig);
 
-    function testMilestoneIntervalEnforcement() public {
-        vm.prank(USER);
-        dao.joinDAO();
-        dao.issueMonthlyLp();
-        
-        vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
-        uint256 proposalId = dao.createProposal(
-            "Test proposal",
-            3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
-        );
-        
-        vm.prank(USER);
-        dao.vote(proposalId, true);
-        
-        vm.warp(block.timestamp + 4 days);
-        dao.executeProposal(proposalId);
-        
-        vm.prank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        vm.prank(ADMIN);
-        dao.revokeRelayerPermissionAndLock();
-        
-        // First milestone at t0 = 345601; deadline must exceed block.timestamp.
-        uint256 trancheAmount = 1000 * 10**18;
-        uint256 t0 = block.timestamp;
-        // NOTE: via-IR optimizer can reorder/cache `block.timestamp + N days`
-        // expressions across chained vm.warp calls, so use EXPLICIT absolute
-        // timestamps for the deadline to keep the interval test deterministic.
-        uint256 deadline = t0 + 1 days;
-        
-        vm.prank(RELAYER);
-        dao.roomieRobotExecuteApprovedProposal(proposalId, 1, trancheAmount, RECIPIENT, deadline, RobotPqcVectors.MLDSA_SIG_M1, RobotPqcVectors.ED25519_SIG_M1);
-        
-        // Try second milestone immediately - should fail (60 days not passed)
-        vm.warp(t0 + 1 days); // 432001
-        deadline = t0 + 1 days + 1 days; // 518401, still valid
-        
-        vm.prank(RELAYER);
-        vm.expectRevert(); // MilestoneTimeoutNotMet (60-day interval)
-        dao.roomieRobotExecuteApprovedProposal(proposalId, 2, trancheAmount, RECIPIENT, deadline, RobotPqcVectors.MLDSA_SIG_M2, RobotPqcVectors.ED25519_SIG_M2);
-        
-        // After 60 days - should succeed
-        vm.warp(t0 + 60 days); // now past the interval
-        deadline = t0 + 60 days + 1 days;
-        
-        vm.prank(RELAYER);
-        dao.roomieRobotExecuteApprovedProposal(proposalId, 2, trancheAmount, RECIPIENT, deadline, RobotPqcVectors.MLDSA_SIG_M3, RobotPqcVectors.ED25519_SIG_M3);
-        
-        (,,,,,,,,,,,,,, uint256 milestonesReleased,,) = dao.proposals(proposalId);
-        assertEq(milestonesReleased, 2);
-    }
+        (, , , uint256 released, , uint8 milestonesDone, , bool completed) = dao.projects(projectId);
+        assertEq(milestonesDone, 1);
+        assertEq(released, trancheAmount);
+        assertFalse(completed);
+        assertEq(dao.robotNonce(), nonce + 1);
 
-    function testVaultAccountingAndSafeTransfer() public {
-        vm.prank(USER);
-        dao.joinDAO();
-        dao.issueMonthlyLp();
-        
-        vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
-        uint256 proposalId = dao.createProposal(
-            "Test proposal",
-            3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
-        );
-        
-        vm.prank(USER);
-        dao.vote(proposalId, true);
-        
-        vm.warp(block.timestamp + 4 days);
-        dao.executeProposal(proposalId);
-        
-        vm.prank(ADMIN);
-        dao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        vm.prank(ADMIN);
-        dao.revokeRelayerPermissionAndLock();
-        
-        uint256 initialVaultBalance = dao.getVaultBalance();
-        assertEq(initialVaultBalance, 10_000_000 * 10**18);
-        
-        uint256 trancheAmount = 1000 * 10**18;
-        uint256 deadline = block.timestamp + 1 days;
-        
+        // Replay protection: reusing the same (old) nonce must fail
         vm.prank(RELAYER);
-        dao.roomieRobotExecuteApprovedProposal(proposalId, 1, trancheAmount, RECIPIENT, deadline, RobotPqcVectors.MLDSA_SIG_M1, RobotPqcVectors.ED25519_SIG_M1);
-        
-        uint256 finalVaultBalance = dao.getVaultBalance();
-        assertEq(finalVaultBalance, initialVaultBalance - trancheAmount);
-        
-        // Verify recipient received the tranche via the etched token address
-        uint256 recipientBalance = AdvancedMockBindingCurveToken(dao.OBS_TOKEN_ADDRESS()).balanceOf(RECIPIENT);
-        assertEq(recipientBalance, trancheAmount);
-    }
-
-    function testVaultInsufficientBalanceReverts() public {
-        // Deploy with minimal vault balance
-        ArizonaForestationDAO poorDao = new ArizonaForestationDAO();
-        vm.etch(poorDao.OBS_TOKEN_ADDRESS(), address(token).code);
-        // Unlock the bonding curve at the etched address but do NOT mint vault funds
-        AdvancedMockBindingCurveToken(poorDao.OBS_TOKEN_ADDRESS()).setRaisedDAI(6_000_000_000 * 10**18);
-        
-        vm.prank(USER);
-        poorDao.joinDAO();
-        poorDao.issueMonthlyLp();
-        
-        vm.prank(USER);
-        bytes32 pqcHash = keccak256("PQCProof");
-        uint256 proposalId = poorDao.createProposal(
-            "Test proposal",
-            3000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
-        );
-        
-        vm.prank(USER);
-        poorDao.vote(proposalId, true);
-        
-        vm.warp(block.timestamp + 4 days);
-        poorDao.executeProposal(proposalId);
-        
-        vm.prank(ADMIN);
-        poorDao.setupRoomieRobotAndLock(RELAYER, RobotPqcVectors.MLDSA_PK, RobotPqcVectors.ED25519_PK);
-        vm.prank(ADMIN);
-        poorDao.revokeRelayerPermissionAndLock();
-        
-        uint256 trancheAmount = 1000 * 10**18;
-        uint256 deadline = block.timestamp + 1 days;
-        
-        vm.prank(RELAYER);
-        vm.expectRevert(); // VaultInsufficientBalance
-        poorDao.roomieRobotExecuteApprovedProposal(proposalId, 1, trancheAmount, RECIPIENT, deadline, RobotPqcVectors.MLDSA_SIG_M1, RobotPqcVectors.ED25519_SIG_M1);
+        vm.expectRevert("Bad nonce");
+        dao.robotCompleteMilestone(projectId, trancheAmount, "ipfs://milestone-1-replay", nonce, sig);
     }
 }

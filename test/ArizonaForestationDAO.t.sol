@@ -41,6 +41,16 @@ contract MockObscuraToken is IObscuraToken {
     }
 }
 
+/// @dev Mock PQC verifier that always approves (used only to exercise robot gate wiring in tests).
+contract MockPQCVerifier {
+    function verify(bytes32, bytes calldata, bytes calldata) external pure returns (bool) {
+        return true;
+    }
+    function verify(bytes32, bytes calldata, bytes32) external pure returns (bool) {
+        return true;
+    }
+}
+
 contract ArizonaForestationDAOTest is Test {
     ArizonaForestationDAO public dao;
     MockObscuraToken public mockObs;
@@ -55,7 +65,7 @@ contract ArizonaForestationDAOTest is Test {
         dao = new ArizonaForestationDAO();
         // Etch mock bytecode to the hardcoded OBS_TOKEN_ADDRESS
         vm.etch(dao.OBS_TOKEN_ADDRESS(), address(mockObs).code);
-        
+
         // IMPORTANT: The etched address has its OWN independent storage from the
         // `mockObs` object. All token operations (vault funding, raised DAI, balances)
         // must be performed THROUGH the etched address so the DAO reads consistent state.
@@ -63,18 +73,28 @@ contract ArizonaForestationDAOTest is Test {
         obs.mint(address(dao), 1_000_000 * 10**18);
         obs.mint(MEMBER1, 1000 * 10**18);
         obs.mint(MEMBER2, 1000 * 10**18);
+
+        // Mock the hardcoded PQC verifier for robot-gated spend tests.
+        MockPQCVerifier verifier = new MockPQCVerifier();
+        vm.etch(dao.PQC_VERIFIER_ADDRESS(), address(verifier).code);
+    }
+
+    function currentMonth() internal view returns (uint256) {
+        return block.timestamp / dao.EPOCH_DURATION();
     }
 
     function testConstants() public view {
         assertEq(dao.OBS_TOKEN_ADDRESS(), 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A);
         assertEq(dao.PQC_VERIFIER_ADDRESS(), 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588);
-        assertEq(dao.INITIAL_ADMIN(), ADMIN);
-        assertEq(dao.QUORUM_THRESHOLD_LP(), 100 * 10**18);
-        assertEq(dao.MONTHLY_LP_ISSUANCE(), 100 * 10**18);
-        assertEq(dao.PROPOSAL_THRESHOLD_LP(), 50 * 10**18);
-        assertEq(dao.BONDING_CURVE_GOAL(), 5_000_000_000 * 10**18);
-        assertEq(dao.MILESTONES_COUNT(), 3);
-        assertEq(dao.MILESTONE_INTERVAL(), 60 days);
+        assertEq(dao.ROBOT_ADMIN(), ADMIN);
+        // Spec: quorum 100 LP, 100 LP/month, 50 LP proposal cost, 1:1 vote weight (LP units)
+        assertEq(dao.QUORUM_THRESHOLD_LP(), 100);
+        assertEq(dao.LP_MONTHLY_AMOUNT(), 100);
+        assertEq(dao.PROPOSAL_COST_LP(), 50);
+        assertEq(dao.BONDING_CURVE_THRESHOLD_DAI(), 5_000_000_000 * 10**18);
+        // Spec: 60-day milestone/tranche gating
+        assertEq(dao.BIMONTHLY_INTERVAL(), 60 days);
+        assertEq(dao.MIN_TRANCHE_INTERVAL(), 60 days);
     }
 
     function testMemberJoinAndMonthlyLpIssuance() public {
@@ -82,185 +102,209 @@ contract ArizonaForestationDAOTest is Test {
         vm.prank(MEMBER1);
         dao.joinDAO();
         assertTrue(dao.isMember(MEMBER1));
-        
+
         // Issue monthly LP (permissionless)
         dao.issueMonthlyLp();
-        
-        uint256 currentMonth = dao.getCurrentMonthId();
-        assertEq(dao.getVotingWeight(MEMBER1, currentMonth), 100 * 10**18);
-        
+
+        uint256 month = currentMonth();
+        assertEq(dao.getVotingWeight(MEMBER1, month), 100);
+
         // Second member joins and gets LP
         vm.prank(MEMBER2);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        assertEq(dao.getVotingWeight(MEMBER2, currentMonth), 100 * 10**18);
+        assertEq(dao.getVotingWeight(MEMBER2, month), 100);
     }
 
     function testMonthlyLpExpiration() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        uint256 currentMonth = dao.getCurrentMonthId();
-        assertEq(dao.getVotingWeight(MEMBER1, currentMonth), 100 * 10**18);
-        
-        // Warp to next month (31 days)
+
+        uint256 month = currentMonth();
+        assertEq(dao.getVotingWeight(MEMBER1, month), 100);
+
+        // Warp to next epoch (31 days) - LP expires at epoch boundary (no carryover)
         vm.warp(block.timestamp + 31 days);
-        
-        // Old month LP should be expired (returns 0)
-        assertEq(dao.getVotingWeight(MEMBER1, currentMonth), 0);
-        
-        // New month LP issuance
+
+        // New epoch has no LP until claimed (old epoch does not carry over)
+        uint256 newMonth = currentMonth();
+        assertEq(dao.getVotingWeight(MEMBER1, newMonth), 0);
+
+        // New epoch LP issuance
         dao.issueMonthlyLp();
-        uint256 newMonth = dao.getCurrentMonthId();
-        assertEq(dao.getVotingWeight(MEMBER1, newMonth), 100 * 10**18);
+        assertEq(dao.getVotingWeight(MEMBER1, newMonth), 100);
     }
 
     function testProposalCreationRequires50Lp() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        // Should succeed with 100 LP (>= 50 threshold)
+
+        // Should succeed with 100 LP (>= 50 threshold). Funded proposal path.
         vm.prank(MEMBER1);
-        bytes32 pqcHash = keccak256("test");
         uint256 proposalId = dao.createProposal(
             "Test proposal",
+            RECIPIENT,
             1000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
+            1,
+            7
         );
         assertEq(proposalId, 1);
+        assertTrue(dao.proposalExists(proposalId));
+        // 50 LP cost deducted (100 - 50 = 50 remaining)
+        assertEq(dao.getVotingWeight(MEMBER1, currentMonth()), 50);
     }
 
     function testProposalCreationFailsWithInsufficientLp() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         // Don't issue LP - member has 0 LP
-        
-        bytes32 pqcHash = keccak256("test");
+
+        vm.prank(MEMBER1);
         vm.expectRevert();
-        dao.createProposal(
-            "Test proposal",
-            1000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
-        );
+        dao.createProposal("Test proposal", RECIPIENT, 1000 * 10**18, 1, 7);
     }
 
-    function testProposalCreationRequiresMandate() public {
+    function testProposalCreationRequiresValidParams() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
-        bytes32 pqcHash = keccak256("test");
+
+        // Empty description rejected (preserves proposal-validation intent)
+        vm.prank(MEMBER1);
         vm.expectRevert();
-        dao.createProposal(
-            "Test proposal",
-            1000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            false // mandate = false
-        );
+        dao.createProposal("", RECIPIENT, 1000 * 10**18, 1, 7);
+
+        // Bad voting days rejected
+        vm.prank(MEMBER1);
+        vm.expectRevert();
+        dao.createProposal("Test proposal", RECIPIENT, 1000 * 10**18, 1, 0);
     }
 
-    function testVotingSnapshotPreventsPowerDisappearance() public {
+    function testVotingWeightCountsOneToOne() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
+
         vm.prank(MEMBER1);
-        bytes32 pqcHash = keccak256("test");
-        uint256 proposalId = dao.createProposal(
-            "Test proposal",
-            1000 * 10**18,
-            payable(RECIPIENT),
-            pqcHash,
-            true
-        );
-        
-        // Advance time but remain within the 3-day voting window.
-        // Voting MUST use the proposal's snapshot month weight (100 LP), independent
-        // of the current month's balance. Verify the voter's power is preserved even
-        // after the LP for the snapshot month would otherwise be spent/expired.
-        (, , , , , , , , uint256 votingMonthId, , , , , , , , ) = dao.proposals(proposalId);
-        
-        // Vote should use snapshot month weight (100 LP)
+        uint256 proposalId = dao.createProposal("Test proposal", RECIPIENT, 1000 * 10**18, 1, 3);
+
+        // Vote uses current-epoch LP weight (1:1). 100 issued - 50 proposal cost = 50 voting LP.
         vm.prank(MEMBER1);
         dao.vote(proposalId, true);
-        
-        (,,,,,,,,,, uint256 yesVotes,,,,,,) = dao.proposals(proposalId);
-        assertEq(yesVotes, 100 * 10**18);
-        assertEq(votingMonthId, dao.getCurrentMonthId());
+
+        (,,,,,, bool finalized, bool passed, uint256 forVotes, uint256 againstVotes) = dao.proposals(proposalId);
+        assertEq(forVotes, 50);
+        assertEq(againstVotes, 0);
+        assertFalse(finalized);
+        assertFalse(passed);
     }
 
     function testDoubleVotePrevented() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
+
         vm.prank(MEMBER1);
-        bytes32 pqcHash = keccak256("test");
-        uint256 proposalId = dao.createProposal("Test", 1000 * 10**18, payable(RECIPIENT), pqcHash, true);
-        
+        uint256 proposalId = dao.createProposal("Test", RECIPIENT, 1000 * 10**18, 1, 3);
+
         vm.prank(MEMBER1);
         dao.vote(proposalId, true);
-        
+
         vm.prank(MEMBER1);
         vm.expectRevert();
         dao.vote(proposalId, true);
     }
 
     function testBondingCurveGate() public {
+        // Spec: 5B DAI unlock via OBS totalDaiCollected()/daiReserve() fallback (no fake DAI deposit)
+        MockObscuraToken obs = MockObscuraToken(dao.OBS_TOKEN_ADDRESS());
+
+        // Below 5B DAI - should not be unlocked
+        obs.setRaisedDAI(1_000 * 10**18);
+        assertEq(dao.bondingCurveRaised(), 1_000 * 10**18);
+        assertFalse(dao.isBondingCurveUnlocked());
+        assertFalse(dao.fundsUnlocked());
+
+        // Fallback to daiReserve() when totalDaiCollected() is zero
+        obs.setRaisedDAI(0);
+        assertEq(dao.bondingCurveRaised(), 0);
+        assertFalse(dao.isBondingCurveUnlocked());
+
+        // At 5B DAI - unlocked
+        obs.setRaisedDAI(5_000_000_000 * 10**18);
+        assertEq(dao.bondingCurveRaised(), 5_000_000_000 * 10**18);
+        assertTrue(dao.isBondingCurveUnlocked());
+        assertTrue(dao.fundsUnlocked());
+
+        // Spending is gated by the bonding curve: set up a passed project, then verify
+        // milestone release reverts below curve and succeeds at/above curve.
         vm.prank(MEMBER1);
         dao.joinDAO();
+        vm.prank(MEMBER2);
+        dao.joinDAO();
         dao.issueMonthlyLp();
-        
         vm.prank(MEMBER1);
-        bytes32 pqcHash = keccak256("test");
-        uint256 proposalId = dao.createProposal("Test", 1000 * 10**18, payable(RECIPIENT), pqcHash, true);
-        
+        uint256 proposalId = dao.createProposal("Fund trees", RECIPIENT, 1000 * 10**18, 1, 3);
         vm.prank(MEMBER1);
-        dao.vote(proposalId, true);
-        
+        dao.vote(proposalId, true); // 50 LP (100 - 50 cost)
+        vm.prank(MEMBER2);
+        dao.vote(proposalId, true); // 100 LP
         vm.warp(block.timestamp + 4 days);
-        
-        // Interact with the token through the etched address (not the mock object)
-        MockObscuraToken obs = MockObscuraToken(dao.OBS_TOKEN_ADDRESS());
-        
-        // Below 5B DAI - should fail
+        dao.finalizeProposal(proposalId);
+        (, , , , , , bool finalized, bool passed, uint256 forVotes,) = dao.proposals(proposalId);
+        assertTrue(finalized);
+        assertTrue(passed);
+        assertEq(forVotes, 150); // quorum met (>= 100)
+
+        // Configure robot (admin only) and activate project
+        bytes memory pqcPub = hex"01";
+        vm.prank(ADMIN);
+        dao.setupRoomieRobotAndLock(ADMIN, pqcPub); // use ADMIN as robot signer for test simplicity
+        uint256 nonce = dao.robotNonce();
+        bytes memory sig = hex"";
+        vm.prank(ADMIN);
+        uint256 projectId = dao.robotActivateProject(proposalId, nonce, sig);
+        assertEq(projectId, 1);
+
+        // Warp past 60-day tranche/auth gate (spec: 60-day milestone/tranche gating)
+        vm.warp(block.timestamp + 60 days);
+
+        // Below curve => milestone spend blocked
         obs.setRaisedDAI(1_000 * 10**18);
-        vm.expectRevert();
-        dao.executeProposal(proposalId);
-        
-        // At 5B DAI - should succeed
+        nonce = dao.robotNonce();
+        vm.prank(ADMIN);
+        vm.expectRevert("Bonding curve not reached");
+        dao.robotCompleteMilestone(projectId, 1000 * 10**18, "ipfs://evidence-1", nonce, sig);
+
+        // At curve => milestone spend succeeds (vault funded in setUp)
         obs.setRaisedDAI(5_000_000_000 * 10**18);
-        dao.executeProposal(proposalId);
-        
-        // executed at index 12: 12 commas before, 4 after
-        (,,,,,,,,,,,, bool executed,,,,) = dao.proposals(proposalId);
-        assertTrue(executed);
+        nonce = dao.robotNonce();
+        uint256 balBefore = obs.balanceOf(RECIPIENT);
+        vm.prank(ADMIN);
+        dao.robotCompleteMilestone(projectId, 1000 * 10**18, "ipfs://evidence-1", nonce, sig);
+        assertEq(obs.balanceOf(RECIPIENT), balBefore + 1000 * 10**18);
     }
 
-    function testProposalTimeout() public {
+    function testProposalFinalizationAfterDeadline() public {
         vm.prank(MEMBER1);
         dao.joinDAO();
         dao.issueMonthlyLp();
-        
+
         vm.prank(MEMBER1);
-        bytes32 pqcHash = keccak256("test");
-        uint256 proposalId = dao.createProposal("Test", 1000 * 10**18, payable(RECIPIENT), pqcHash, true);
-        
+        uint256 proposalId = dao.createProposal("Test", RECIPIENT, 1000 * 10**18, 1, 3);
+
         // Don't vote, warp past voting period
         vm.warp(block.timestamp + 4 days);
-        
-        // Anyone can timeout the proposal
-        dao.timeoutProposal(proposalId);
-        
-        // timedOut at index 15: 15 commas before, 1 after
-        (,,,,,,,,,,,,,,, bool timedOut,) = dao.proposals(proposalId);
-        assertTrue(timedOut);
+
+        // Anyone can finalize after deadline; no quorum/votes => not passed
+        dao.finalizeProposal(proposalId);
+
+        (, , , , , , bool finalized, bool passed, uint256 forVotes, uint256 againstVotes) = dao.proposals(proposalId);
+        assertTrue(finalized);
+        assertFalse(passed);
+        assertEq(forVotes, 0);
+        assertEq(againstVotes, 0);
     }
 }
